@@ -8,6 +8,7 @@
 using strata::program::SegmentRange;
 using strata::program::plan_ranges;
 using strata::program::validate_ranges;
+using strata::program::validate_range;
 
 static int failures = 0;
 static void expect(bool ok, const char* what) {
@@ -49,6 +50,12 @@ int main() {
     expect(!validate_ranges(48, {{0, 20}, {20, 40}}, err), "a plan of another model is refused");
     expect(!validate_ranges(40, {{0, 40}, {40, 40}}, err), "an empty range is refused");
     expect(!validate_ranges(40, {{1, 40}}, err), "a list that starts at 1 is refused");
+    expect(!validate_ranges(40, {{0, 1}, {1, 40}}, err), "a split at layer 1 is refused (the head range lacks layer 1)");
+    expect(!validate_range(40, 0, 1, err), "a head range [0,1) is refused");
+    expect(!validate_range(40, 1, 40, err), "a single range that starts at 1 is refused");
+    expect(validate_range(40, 0, 2, err) && validate_range(40, 2, 40, err), "head [0,2) and tail [2,40) pass");
+    r.clear();
+    expect(!plan_ranges(40, {1, 40}, r, err) && r.empty(), "a failed plan leaves out empty");
     expect(!validate_ranges(40, {}, err), "an empty list is refused");
     expect(validate_ranges(40, {{0, 20}, {20, 40}}, err), "an adjacent covering list is accepted");
     // A cut before the PLE lands in the same place: layer 1 is always in the first range.

@@ -22752,6 +22752,7 @@ int main(int argc, char** argv) {
             }
             cur = ids;
             const Clock::time_point r0 = Clock::now();
+            strata::program::ReqTrace::get().request_start(n, max_new);
             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
             tr("r0");
             strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: the last save's copy has landed
@@ -26060,8 +26061,9 @@ int main(int argc, char** argv) {
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
             const Clock::time_point d0 = Clock::now();
-            strata::program::ReqTrace::get().request_start(p, max_new, ver.ms_wait, ver.ms_pool, ver.ms_host, ver.ms_commit,
-                                          drive.d.cache_hits, drive.d.multi_misses, drive.d.pcie_experts);
+            strata::program::ReqTrace::get().decode_start(p, prompt_ms, ver.ms_wait, ver.ms_pool, ver.ms_host,
+                                                          ver.ms_commit, drive.d.cache_hits, drive.d.multi_misses,
+                                                          drive.d.pcie_experts);
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
             struct DecSnap {
@@ -27558,9 +27560,10 @@ int main(int argc, char** argv) {
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
-                    strata::program::ReqTrace::get().window(T, p, msd(tw0, tw1), msd(tw1, tw2), msd(tw2, tw3),
-                                           ver.ms_wait, ver.ms_pool, ver.ms_host, ver.ms_commit,
-                                           drive.d.cache_hits, drive.d.multi_misses, drive.d.pcie_experts);
+                    strata::program::ReqTrace::get().window(T, p, msd(round0, tw3), msd(tw0, tw1), msd(tw1, tw2),
+                                           msd(tw2, tw3), ver.ms_wait, ver.ms_pool, ver.ms_host,
+                                           ver.ms_commit, drive.d.cache_hits, drive.d.multi_misses,
+                                           drive.d.pcie_experts);
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 if (adapt_thr.joinable()) {
