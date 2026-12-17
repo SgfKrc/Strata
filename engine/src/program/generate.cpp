@@ -219,6 +219,7 @@
 
 #include <cuda_runtime.h>
 #include "strata/core/nv8211.hpp"
+#include "strata/program/req_trace.hpp"
 // REVIEW-NV M3: the engine's main card takes the #8211 drafting / batching defaults (a CUDA card of the strata/core/nv8211.hpp table).  Set once at
 // start; false on HIP, Metal and SYCL, which keep the 0.1.75.1 defaults (STRATA_SUFFIX_SHADOW, STRATA_BATCH_WIDE_DF2, STRATA_BATCH_ASYNC_COMMIT,
 // STRATA_SOLO_DF2_DEFER, the pipelined-groups MTP rows and the suffix index; each switch still wins in both directions).
@@ -26059,6 +26060,8 @@ int main(int argc, char** argv) {
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
             const Clock::time_point d0 = Clock::now();
+            strata::program::ReqTrace::get().request_start(p, max_new, ver.ms_wait, ver.ms_pool, ver.ms_host, ver.ms_commit,
+                                          drive.d.cache_hits, drive.d.multi_misses, drive.d.pcie_experts);
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
             struct DecSnap {
@@ -27555,6 +27558,9 @@ int main(int argc, char** argv) {
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
+                    strata::program::ReqTrace::get().window(T, p, msd(tw0, tw1), msd(tw1, tw2), msd(tw2, tw3),
+                                           ver.ms_wait, ver.ms_pool, ver.ms_host, ver.ms_commit,
+                                           drive.d.cache_hits, drive.d.multi_misses, drive.d.pcie_experts);
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 if (adapt_thr.joinable()) {
@@ -28013,6 +28019,11 @@ int main(int argc, char** argv) {
                             (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
                             (long long) req_offload, chain_txt, (long long) req_chunk,
                             (long long) (sp.chain_experts_streamed() - streamed0));
+                strata::program::ReqTrace::get().request_end(produced_n, dec_windows, prompt_ms, decode_ms, finish,
+                                            (int64_t) (sp.chain_experts_streamed() - streamed0),
+                                            (int64_t) (src.file_reads() - files0),
+                                            (double) (src.file_read_bytes() - file_bytes0) / 1e6,
+                                            (int64_t) req_hits, (int64_t) req_offload);
                 std::fflush(stdout);
             };
             if (!clone_admission) publish_done();
