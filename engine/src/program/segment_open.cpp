@@ -12,7 +12,7 @@
 
 static void usage() {
     std::fprintf(stderr, "usage: segment_open_probe --pack DIR --native-dense-gguf FILE --layers LB:LE "
-                         "[--native-head-gguf FILE] [--device N] [--context N] [--handoff-rows N]\n");
+                         "[--native-head-gguf FILE] [--ple-gguf FILE] [--device N] [--context N] [--handoff-rows N]\n");
 }
 
 int main(int argc, char** argv) {
@@ -27,6 +27,7 @@ int main(int argc, char** argv) {
         if (a == "--pack") o.pack = next();
         else if (a == "--native-dense-gguf") o.native_dense_gguf = next();
         else if (a == "--native-head-gguf") o.native_head_gguf = next();
+        else if (a == "--ple-gguf") o.ple_gguf = next();
         else if (a == "--device") o.device = std::atoi(next());
         else if (a == "--context") o.max_context = std::atoll(next());
         else if (a == "--handoff-rows") o.handoff_rows = std::atoll(next());
@@ -53,12 +54,13 @@ int main(int argc, char** argv) {
     }
     const auto& s = seg.stats();
     std::printf("{\"event\":\"open\",\"ok\":true,\"layer_begin\":%lld,\"layer_end\":%lld,\"weights_bytes\":%llu,"
-                "\"dense_bytes\":%llu,\"head_bytes\":%llu,\"session_bytes\":%llu,\"handoff_bytes\":%llu,"
+                "\"dense_bytes\":%llu,\"head_bytes\":%llu,\"session_bytes\":%llu,\"handoff_bytes\":%llu,\"ple_table_bytes\":%llu,"
                 "\"device_free_before\":%llu,\"device_free_after_open\":%llu,\"handoff_rows\":%lld,\"handoff_floats_per_row\":%lld}\n",
                 (long long) seg.layer_begin(), (long long) seg.layer_end(),
                 (unsigned long long) s.weights_bytes, (unsigned long long) s.dense_bytes,
                 (unsigned long long) s.head_bytes, (unsigned long long) s.session_bytes,
-                (unsigned long long) s.handoff_bytes, (unsigned long long) s.device_free_before,
+                (unsigned long long) s.handoff_bytes, (unsigned long long) s.ple_table_bytes,
+                (unsigned long long) s.device_free_before,
                 (unsigned long long) s.device_free_after_open, (long long) seg.handoff().rows(),
                 (long long) seg.handoff().floats_per_row());
     seg.close();

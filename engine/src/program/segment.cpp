@@ -13,6 +13,10 @@
 #include "strata/core/session.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/core/layer.hpp"
+#include "strata/kernels/ngram.hpp"
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/artifact/model_family.hpp"
 
 #include <cuda_runtime.h>
 
@@ -89,6 +93,13 @@ struct LayerSegment::Impl {
     uint64_t session_len = 0;
     cudaStream_t stream = nullptr;
     HandoffBuffer handoff;
+    kernels::PleTable ple_table;   // head ranges only: the PLE table, kept open until close()
+    core::NativeEmbed native_embed;   // head ranges only: embedding rows, read from the GGUF
+    bool native_embed_set = false;
+    std::vector<float> ple_emb_host;
+    float* ple_emb_dev = nullptr;
+    float* ple_scratch = nullptr;
+    uint64_t ple_table_bytes = 0;
     SegmentStats stats;
 };
 
@@ -115,9 +126,13 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
     const int64_t lb = o.layer_begin;
     const int64_t le = o.layer_end < 0 ? g.n_layers : o.layer_end;
     if (!validate_range(g.n_layers, lb, le, err)) return false;
-    if (lb < 2) {
-        err = "segment: a range starting below layer 2 owns layers 0..1 (embedding and the PLE). The PLE table "
-              "wiring is not part of P1.1 yet: open a tail range [k, n_layers), k >= 2";
+    const bool head = lb == 0;   // the range that owns layer 0 also owns the embedding and the PLE (layer 1)
+    if (lb == 1) {
+        err = "segment: a range cannot start at layer 1 (it would own the PLE at layer 1 without layer 0's embedding)";
+        return false;
+    }
+    if (head && o.ple_gguf.empty()) {
+        err = "segment: a head range [0,k) needs --ple-gguf (the PLE table)";
         return false;
     }
     s.opts = o;
@@ -141,7 +156,7 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
     std::set<std::string> skip;
     if (!core::NativeDense::served_names(dense_shards, /*include_ple_key*/ false, skip, err)) return fail();
     skip.insert("output.weight");       // the native head reads the GGUF's output row itself
-    skip.insert("token_embd.weight");    // the embedding belongs to the range that owns layer 0
+    skip.insert("token_embd.weight");   // the embedding is read from the GGUF by NativeEmbed (a head range loads it)
     {
         std::ifstream idx(o.pack + "/index.txt");
         if (!idx) {
@@ -187,6 +202,88 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
         if (!s.head.load(head_shards, g.n_embd, wo->ne1, err)) return fail();
     }
 
+    if (head) {
+        if (!s.native_embed.load(dense_shards, g.n_embd, g.n_vocab, err)) return fail();
+        core::set_native_embed(&s.native_embed);
+        s.native_embed_set = true;
+        kernels::PleIoOptions pio;
+        pio.mode = kernels::PleIo::Mmap;   // the P0 configuration reads the table with --ple-io mmap
+        if (!s.ple_table.open(o.ple_gguf, err, pio)) return fail();
+        s.ple_table_bytes = s.ple_table.table_bytes();
+        const core::WeightRef* wk = s.wt.find("blk.1.ple_key.weight");
+        const core::WeightRef* wv = s.wt.find("blk.1.ple_value.weight");
+        const core::WeightRef* wnk = s.wt.find("blk.1.ple_norm_key.weight");
+        const core::WeightRef* wnq = s.wt.find("blk.1.ple_norm_query.weight");
+        const core::WeightRef* wnc = s.wt.find("blk.1.ple_norm_conv.weight");
+        const core::WeightRef* wc = s.wt.find("blk.1.ple_conv1d.weight");
+        if (!wk || !wv || !wnk || !wnq || !wnc || !wc) {
+            err = "segment: the pack has no blk.1.ple_* tensors, so the PLE cannot be wired";
+            return fail();
+        }
+        if (!wk->quantized()) {
+            s.ss.ple.w.key_bf16 = (const uint16_t*) wk->data;
+        } else if (wk->data != nullptr) {
+            s.ss.ple.w.key_codes = (const uint8_t*) wk->data;
+            s.ss.ple.w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
+        }
+        s.ss.ple.w.value_bf16 = (const uint16_t*) wv->data;
+        s.ss.ple.w.norm_key = (const float*) wnk->data;
+        s.ss.ple.w.norm_query = (const float*) wnq->data;
+        s.ss.ple.w.norm_conv = (const float*) wnc->data;
+        // the PLE conv1d kernel reads F16 (the same check generate.cpp makes before wiring it)
+        const bool f16 = wc->kind == core::WeightKind::F16InF32 ||
+                         (wc->kind == core::WeightKind::Verbatim && wc->code_bits == 0);
+        if (!f16 || wc->bytes != (uint64_t) wc->elements * 2) {
+            err = "segment: blk.1.ple_conv1d.weight is not stored as F16; repack with tools/iq_pack.py";
+            return fail();
+        }
+        s.ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
+        // the hash constants: the artifact defaults, then the model file's own arrays when it carries them
+        s.ss.ple.consts = kernels::ple_artifact_consts();
+        try {
+            strata::GgufFile mg(dense_shards.front());
+            const std::string p = std::string(model_family_arch(g.family)) + ".";
+            std::vector<uint64_t> pm, pv, po;
+            auto arr = [&](const char* k, std::vector<uint64_t>& out) {
+                const strata::MetaValue* v = mg.get(p + k);
+                if (v == nullptr || v->type != strata::MetaType::ARRAY) return false;
+                for (const strata::MetaValue& e : v->items) out.push_back(e.u);
+                return true;
+            };
+            const bool a1 = arr("ple.layer_multipliers", pm), a2 = arr("ple.head_vocab_sizes", pv),
+                       a3 = arr("ple.head_offsets", po);
+            if (a1 || a2 || a3) {
+                std::string perr;
+                if (!(a1 && a2 && a3) || !kernels::ple_consts_from_arrays(pm, pv, po, 0, s.ss.ple.consts, perr)) {
+                    err = "segment: the PLE hash constants in the model file are not usable: " +
+                          (perr.empty() ? std::string("one of the three arrays is missing") : perr);
+                    return fail();
+                }
+            }
+        } catch (const std::exception& e) {
+            err = std::string("segment: reading the PLE hash constants: ") + e.what();
+            return fail();
+        }
+        for (int h = 0; h < (int) kernels::PLE_N_HEADS; ++h) {
+            if (s.ss.ple.consts.offset[h] + s.ss.ple.consts.vocab[h] > s.ple_table.rows()) {
+                err = "segment: a PLE head reaches past the PLE table rows";
+                return fail();
+            }
+        }
+        s.ss.ple.table = &s.ple_table;
+        s.ss.ple.token = &s.ss.ple_token;
+        s.ss.ple.prev = s.ss.ple_prev;
+        s.ple_emb_host.assign((size_t) kernels::NG_N_EMBD, 0.f);
+        s.ss.ple.emb_host = s.ple_emb_host.data();
+        if (cudaMalloc((void**) &s.ple_emb_dev, (size_t) kernels::NG_N_EMBD * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &s.ple_scratch, (size_t) core::ple_run_scratch_bytes()) != cudaSuccess) {
+            cudaGetLastError();
+            err = "segment: the PLE buffers failed";
+            return fail();
+        }
+        s.ss.ple.emb_dev = s.ple_emb_dev;
+        s.ss.ple.scratch = s.ple_scratch;
+    }
     if (cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess) {
         cudaGetLastError();
         err = "segment: the stream failed";
@@ -218,6 +315,7 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
     s.stats.head_bytes = s.head.weight_bytes();
     s.stats.session_bytes = s.session_len;
     s.stats.handoff_bytes = s.handoff.bytes();
+    s.stats.ple_table_bytes = s.ple_table_bytes;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) s.stats.device_free_after_open = free_b;
     s.open = true;
     return true;
@@ -240,6 +338,11 @@ void LayerSegment::close() {
         cudaFree(s.session_buf);
         s.session_buf = nullptr;
     }
+    if (s.ple_table.is_open()) s.ple_table.close();
+    if (s.ple_emb_dev != nullptr) { cudaFree(s.ple_emb_dev); s.ple_emb_dev = nullptr; }
+    if (s.ple_scratch != nullptr) { cudaFree(s.ple_scratch); s.ple_scratch = nullptr; }
+    s.ple_emb_host.clear();
+    if (s.native_embed_set) { core::set_native_embed(nullptr); s.native_embed_set = false; }
     s.head.unload();
     s.dense.release();
     s.wt = core::WeightTable{};

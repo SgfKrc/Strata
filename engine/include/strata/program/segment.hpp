@@ -4,7 +4,8 @@
 // session, the output head on the last range, and the local hand-off buffer the verify path will write its
 // residual into (or read from).  It never constructs, points at or calls another segment.  P1.1 delivers the
 // construction, destruction, resource accounting and hand-off buffer; prefill/verify wiring is the next work
-// package (P1.2/P1.3).  Head ranges (begin < 2) need the PLE table wiring and are refused for now.
+// package (P1.2/P1.3).  A head range (begin == 0) also opens the PLE table and wires it; a range that starts at 1
+// (which no cut can produce) is refused.
 #pragma once
 
 #include <cstdint>
@@ -134,6 +135,7 @@ struct SegmentStats {
     uint64_t head_bytes = 0;
     uint64_t session_bytes = 0;
     uint64_t handoff_bytes = 0;
+    uint64_t ple_table_bytes = 0;
     uint64_t device_free_before = 0;
     uint64_t device_free_after_open = 0;
     uint64_t device_free_after_close = 0;
@@ -148,6 +150,7 @@ struct SegmentOptions {
     int64_t layer_end = -1;           // -1: the model's n_layers
     int64_t max_context = 4096;
     int64_t handoff_rows = 8;         // windows up to T=8 (the first version's limit)
+    std::string ple_gguf;              // the PLE table (head ranges only; required when layer_begin == 0)
 };
 
 /// One layer range, alone: open() loads its weights and carves its session; close() releases everything.
