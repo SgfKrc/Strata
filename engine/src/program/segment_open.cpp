@@ -10,14 +10,45 @@
 #include <cstring>
 #include <string>
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <psapi.h>
+static unsigned long long probe_working_set() {
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) return 0;
+    return (unsigned long long) pmc.WorkingSetSize;
+}
+#else
+static unsigned long long probe_working_set() { return 0; }
+#endif
+
+static std::string json_escape(const std::string& s) {
+    std::string out;
+    for (const unsigned char c : s) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", (unsigned) c); out += b; }
+            else out += (char) c;
+        }
+    }
+    return out;
+}
+
 static void usage() {
     std::fprintf(stderr, "usage: segment_open_probe --pack DIR --native-dense-gguf FILE --layers LB:LE "
-                         "[--native-head-gguf FILE] [--ple-gguf FILE] [--device N] [--context N] [--handoff-rows N]\n");
+                         "[--native-head-gguf FILE] [--ple-gguf FILE] [--device N] [--context N] [--handoff-rows N] [--cycles N] [--fail-first]\n");
 }
 
 int main(int argc, char** argv) {
     strata::program::SegmentOptions o;
     bool have_layers = false;
+    int cycles = 1;
+    bool fail_first = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* {
@@ -31,6 +62,8 @@ int main(int argc, char** argv) {
         else if (a == "--device") o.device = std::atoi(next());
         else if (a == "--context") o.max_context = std::atoll(next());
         else if (a == "--handoff-rows") o.handoff_rows = std::atoll(next());
+        else if (a == "--cycles") cycles = std::atoi(next());
+        else if (a == "--fail-first") fail_first = true;
         else if (a == "--layers") {
             const char* v = next();
             char* endp = nullptr;
@@ -46,25 +79,41 @@ int main(int argc, char** argv) {
 
     strata::program::LayerSegment seg;
     std::string err;
+    if (fail_first) {   // an open that fails after loading the embedding must leave nothing behind
+        strata::program::SegmentOptions bad = o;
+        bad.ple_gguf = "missing-table.gguf";
+        std::string ferr;
+        const bool ok = seg.open(bad, ferr);
+        std::printf("{\"event\":\"fail_first\",\"ok\":%s,\"error\":\"%s\",\"working_set_bytes\":%llu}\n",
+                    ok ? "true" : "false", json_escape(ferr).c_str(), probe_working_set());
+        if (ok) { seg.close(); return 1; }
+    }
+    for (int cycle = 1; cycle <= cycles; ++cycle) {
+    err.clear();
     const bool ok = seg.open(o, err);
     if (!ok) {
-        std::printf("{\"event\":\"open\",\"ok\":false,\"error\":\"%s\"}\n", err.c_str());
+        std::printf("{\"event\":\"open\",\"ok\":false,\"cycle\":%d,\"error\":\"%s\"}\n", cycle, json_escape(err).c_str());
         seg.close();
         return 1;
     }
     const auto& s = seg.stats();
-    std::printf("{\"event\":\"open\",\"ok\":true,\"layer_begin\":%lld,\"layer_end\":%lld,\"weights_bytes\":%llu,"
+    std::printf("{\"event\":\"open\",\"ok\":true,\"cycle\":%d,\"layer_begin\":%lld,\"layer_end\":%lld,\"weights_bytes\":%llu,"
                 "\"dense_bytes\":%llu,\"head_bytes\":%llu,\"session_bytes\":%llu,\"handoff_bytes\":%llu,\"ple_table_bytes\":%llu,"
+                "\"embed_bytes\":%llu,\"embed_in_vram\":%s,\"ple_workspace_bytes\":%llu,\"host_pinned_bytes\":%llu,"
                 "\"device_free_before\":%llu,\"device_free_after_open\":%llu,\"handoff_rows\":%lld,\"handoff_floats_per_row\":%lld}\n",
-                (long long) seg.layer_begin(), (long long) seg.layer_end(),
+                cycle, (long long) seg.layer_begin(), (long long) seg.layer_end(),
                 (unsigned long long) s.weights_bytes, (unsigned long long) s.dense_bytes,
                 (unsigned long long) s.head_bytes, (unsigned long long) s.session_bytes,
                 (unsigned long long) s.handoff_bytes, (unsigned long long) s.ple_table_bytes,
+                (unsigned long long) s.embed_bytes, s.embed_in_vram ? "true" : "false",
+                (unsigned long long) s.ple_workspace_bytes, (unsigned long long) s.host_pinned_bytes,
                 (unsigned long long) s.device_free_before,
                 (unsigned long long) s.device_free_after_open, (long long) seg.handoff().rows(),
                 (long long) seg.handoff().floats_per_row());
     seg.close();
-    std::printf("{\"event\":\"close\",\"ok\":%s,\"device_free_after_close\":%llu}\n",
-                seg.is_open() ? "false" : "true", (unsigned long long) seg.stats().device_free_after_close);
+    std::printf("{\"event\":\"close\",\"ok\":%s,\"cycle\":%d,\"device_free_after_close\":%llu,\"working_set_bytes\":%llu}\n",
+                seg.is_open() ? "false" : "true", cycle, (unsigned long long) seg.stats().device_free_after_close,
+                probe_working_set());
+    }
     return 0;
 }

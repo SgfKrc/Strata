@@ -17,6 +17,19 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/model_family.hpp"
+#include "strata/core/family_layout.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/gr.hpp"
+#include "strata/kernels/native_gdn.hpp"
+#include "strata/kernels/native_moe.hpp"
+#include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
+#include "strata/kernels/native_rope.hpp"
+#include "strata/kernels/native_router.hpp"
+#include "strata/kernels/ple.hpp"
+#include "strata/kernels/rope_scaling.hpp"
+#include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/window_limits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -40,6 +53,10 @@ bool HandoffBuffer::allocate(int64_t floats_per_row, int64_t rows, std::string& 
     }
     if (floats_per_row <= 0 || rows <= 0) {
         err = "handoff: the buffer size must be positive";
+        return false;
+    }
+    if ((uint64_t) rows > UINT64_MAX / (uint64_t) floats_per_row) {
+        err = "handoff: the buffer size overflows";
         return false;
     }
     const uint64_t n = (uint64_t) rows * (uint64_t) floats_per_row;
@@ -94,8 +111,9 @@ struct LayerSegment::Impl {
     cudaStream_t stream = nullptr;
     HandoffBuffer handoff;
     kernels::PleTable ple_table;   // head ranges only: the PLE table, kept open until close()
-    core::NativeEmbed native_embed;   // head ranges only: embedding rows, read from the GGUF
+    std::unique_ptr<core::NativeEmbed> native_embed;   // head ranges only: embedding rows, read from the GGUF
     bool native_embed_set = false;
+    bool dense_range_set = false;
     std::vector<float> ple_emb_host;
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
@@ -122,17 +140,21 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
         err = "segment: --pack and --native-dense-gguf are required";
         return false;
     }
-    const core::ModelGeometry& g = core::kCompiledGeometry;
+    core::ModelGeometry g = core::kCompiledGeometry;
     const int64_t lb = o.layer_begin;
-    const int64_t le = o.layer_end < 0 ? g.n_layers : o.layer_end;
+    const int64_t le = o.layer_end == -1 ? g.n_layers : o.layer_end;   // -1 is the only sentinel; any other negative fails
     if (!validate_range(g.n_layers, lb, le, err)) return false;
     const bool head = lb == 0;   // the range that owns layer 0 also owns the embedding and the PLE (layer 1)
-    if (lb == 1) {
-        err = "segment: a range cannot start at layer 1 (it would own the PLE at layer 1 without layer 0's embedding)";
-        return false;
-    }
     if (head && o.ple_gguf.empty()) {
         err = "segment: a head range [0,k) needs --ple-gguf (the PLE table)";
+        return false;
+    }
+    if (o.max_context <= 0 || o.max_context > 2147483647LL - 8) {
+        err = "segment: --context must be positive and below 2^31";
+        return false;
+    }
+    if (o.handoff_rows < 1 || o.handoff_rows > kernels::kVerifyNarrowT) {
+        err = "segment: --handoff-rows must be in 1.." + std::to_string(kernels::kVerifyNarrowT) + " (the first version's T limit)";
         return false;
     }
     s.opts = o;
@@ -153,6 +175,37 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
     };
 
     const std::vector<std::string> dense_shards = strata::gguf_split_paths(o.native_dense_gguf);
+    // The model file's geometry and the native arithmetic switches: the same rules the native (IQ) startup of
+    // generate.cpp applies before any session state is sized.  Without them the single segment runs a different
+    // arithmetic path from `strata --serve` on the same weights (STRATA-P1.1.md §6.2).
+    try {
+        strata::GgufFile meta(dense_shards.front());
+        int64_t top_k = g.n_expert_used;
+        if (!core::geometry_from_gguf(meta, g, top_k, err)) return fail();
+        const std::string mismatch = core::compiled_geometry_mismatch(g);
+        if (!mismatch.empty()) { err = "segment: " + mismatch; return fail(); }
+        const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
+        kernels::RopeScaling rc;
+        if (const strata::MetaValue* v = meta.get(p + "rope.freq_base")) rc.freq_base = v->num();
+        kernels::rope_scaling_set(rc);
+    } catch (const std::exception& e) {
+        err = std::string("segment: reading the model geometry: ") + e.what();
+        return fail();
+    }
+    if (!kernels::cpu::expert_layout_load(o.pack, g.n_layers, g.n_expert, err)) return fail();
+    core::NativeDense::apply_hc_q8_default(dense_shards);
+    kernels::native_rope_set_enabled(true);
+    kernels::native_qsa_indexer_set_enabled(true);
+    kernels::native_qsa_set_enabled(true);
+    kernels::native_router_set_enabled(true);
+    kernels::native_gdn_set_enabled(true);
+    kernels::native_moe_combine_set_enabled(true);
+    kernels::gr_set_native_mmvf(true);
+    kernels::ple_set_native_bf16(true);
+    kernels::ple_set_native_postops(true);
+    kernels::shared_expert_set_native_bf16(true);
+    core::layer_set_fused_gr(true);
+    core::layer_set_native_bf16(true);
     std::set<std::string> skip;
     if (!core::NativeDense::served_names(dense_shards, /*include_ple_key*/ false, skip, err)) return fail();
     skip.insert("output.weight");       // the native head reads the GGUF's output row itself
@@ -189,6 +242,7 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
     if (!s.wt.load(o.pack, s.weight_arena, wb, err, &skip)) return fail();
 
     core::NativeDense::set_layer_range((int) lb, (int) le);
+    s.dense_range_set = true;
     if (!s.dense.load(dense_shards, s.wt, err, /*include_ple_key*/ false, lb, le)) return fail();
 
     if (le == g.n_layers) {
@@ -203,8 +257,9 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
     }
 
     if (head) {
-        if (!s.native_embed.load(dense_shards, g.n_embd, g.n_vocab, err)) return fail();
-        core::set_native_embed(&s.native_embed);
+        s.native_embed = std::make_unique<core::NativeEmbed>();
+        if (!s.native_embed->load(dense_shards, g.n_embd, g.n_vocab, err)) return fail();
+        core::set_native_embed(s.native_embed.get());
         s.native_embed_set = true;
         kernels::PleIoOptions pio;
         pio.mode = kernels::PleIo::Mmap;   // the P0 configuration reads the table with --ple-io mmap
@@ -316,6 +371,12 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
     s.stats.session_bytes = s.session_len;
     s.stats.handoff_bytes = s.handoff.bytes();
     s.stats.ple_table_bytes = s.ple_table_bytes;
+    if (s.native_embed) {
+        s.stats.embed_bytes = s.native_embed->bytes();
+        s.stats.embed_in_vram = s.native_embed->in_vram();
+    }
+    if (head) s.stats.ple_workspace_bytes = (uint64_t) kernels::NG_N_EMBD * sizeof(float) + core::ple_run_scratch_bytes();
+    s.stats.host_pinned_bytes = s.handoff.bytes() + (s.native_embed && !s.native_embed->in_vram() ? s.native_embed->bytes() : 0);
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) s.stats.device_free_after_open = free_b;
     s.open = true;
     return true;
@@ -324,6 +385,7 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
 void LayerSegment::close() {
     if (!impl_) return;
     Impl& s = *impl_;
+    if (s.device >= 0 && cudaSetDevice(s.device) != cudaSuccess) (void) cudaGetLastError();
     if (s.stream != nullptr) {
         cudaStreamSynchronize(s.stream);
         cudaStreamDestroy(s.stream);
@@ -333,16 +395,17 @@ void LayerSegment::close() {
     if (s.session_buf != nullptr) {
         core::session_release(s.ss);
         delete[] s.ss.qsa_states;
-        s.ss.qsa_states = nullptr;
-        s.ss = core::SessionState{};
         cudaFree(s.session_buf);
         s.session_buf = nullptr;
+        s.session_len = 0;
     }
+    s.ss = core::SessionState{};   // also drops a PLE wiring left by an open that failed before session_init
     if (s.ple_table.is_open()) s.ple_table.close();
     if (s.ple_emb_dev != nullptr) { cudaFree(s.ple_emb_dev); s.ple_emb_dev = nullptr; }
     if (s.ple_scratch != nullptr) { cudaFree(s.ple_scratch); s.ple_scratch = nullptr; }
     s.ple_emb_host.clear();
     if (s.native_embed_set) { core::set_native_embed(nullptr); s.native_embed_set = false; }
+    s.native_embed.reset();   // NativeEmbed owns its host / VRAM allocation: destroy it, do not reuse it
     s.head.unload();
     s.dense.release();
     s.wt = core::WeightTable{};
@@ -350,9 +413,22 @@ void LayerSegment::close() {
         cudaFree(s.weight_arena);
         s.weight_arena = nullptr;
     }
-    core::NativeDense::set_layer_range(-1, -1);
+    if (s.dense_range_set) {
+        core::NativeDense::set_layer_range(-1, -1);
+        s.dense_range_set = false;
+    }
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) s.stats.device_free_after_close = free_b;
+    s.stats.weights_bytes = 0;
+    s.stats.dense_bytes = 0;
+    s.stats.head_bytes = 0;
+    s.stats.session_bytes = 0;
+    s.stats.handoff_bytes = 0;
+    s.stats.ple_table_bytes = 0;
+    s.stats.embed_bytes = 0;
+    s.stats.embed_in_vram = false;
+    s.stats.ple_workspace_bytes = 0;
+    s.stats.host_pinned_bytes = 0;
     s.open = false;
 }
 

@@ -20,48 +20,33 @@ struct SegmentRange {
     int64_t end = 0;     // one past the last layer
 };
 
-/// Cut points to ranges: cut i is the first layer of the stage after the first (as --layer-split K).  Each cut is
-/// at least 2 (layers 0 and 1 stay together: layer 1 carries the PLE), strictly increasing and below n_layers; the
-/// ranges then cover [0, n_layers) exactly.  Empty cuts = the whole model in one range.
-inline bool plan_ranges(int64_t n_layers, const std::vector<int64_t>& cuts, std::vector<SegmentRange>& out, std::string& err) {
-    out.clear();
-    int64_t prev = 0;
-    for (size_t i = 0; i < cuts.size(); ++i) {
-        const int64_t cut = cuts[i];
-        if (cut < 2) {
-            err = "plan: cut " + std::to_string((long long) cut) + " leaves layer 1 (the PLE) without its head range; a cut is at least 2";
-            return false;
-        }
-        if (cut <= prev) {
-            err = "plan: cuts must be strictly increasing (" + std::to_string((long long) cut) + " after " +
-                  std::to_string((long long) prev) + ")";
-            return false;
-        }
-        if (cut >= n_layers) {
-            err = "plan: cut " + std::to_string((long long) cut) + " is not below the model's " +
-                  std::to_string((long long) n_layers) + " layers";
-            return false;
-        }
-        out.push_back({prev, cut});
-        prev = cut;
+/// Validate one range of a model with n_layers layers: it is inside the model, and layers 0 and 1 stay
+/// together - the head range [0,k) owns layer 1 (the PLE) and k >= 2; a range starting at any later layer
+/// starts at 2 or above.  begin == 0 is the head range.
+inline bool validate_range(int64_t n_layers, int64_t begin, int64_t end, std::string& err) {
+    if (n_layers < 2) {
+        err = "segment: the model has fewer than 2 layers";
+        return false;
     }
-    out.push_back({prev, n_layers});
-    int64_t at = 0;
-    for (const SegmentRange& r : out) {
-        if (r.begin != at || r.end <= r.begin) {
-            err = "plan: the ranges do not tile [0, n_layers)";
+    if (begin < 0 || end > n_layers || begin >= end) {
+        err = "segment: range [" + std::to_string((long long) begin) + ", " + std::to_string((long long) end) +
+              ") is outside the model's " + std::to_string((long long) n_layers) + " layers";
+        return false;
+    }
+    if (begin == 0) {
+        if (end < 2) {
+            err = "plan: the head range [0, " + std::to_string((long long) end) + ") leaves layer 1 (the PLE) out";
             return false;
         }
-        at = r.end;
-    }
-    if (at != n_layers) {
-        err = "plan: the ranges do not cover the model's layers";
+    } else if (begin < 2) {
+        err = "plan: a range cannot start at layer 1 (the PLE belongs with layer 0's embedding)";
         return false;
     }
     return true;
 }
 
-/// The same judgement for an explicit range list: no gap, no overlap, starts at 0 and ends at n_layers.
+/// The same judgement for an explicit range list: no gap, no overlap, starts at 0 and ends at n_layers, and
+/// every range passes validate_range (the head range holds layer 1; no range starts at 1).
 inline bool validate_ranges(int64_t n_layers, const std::vector<SegmentRange>& ranges, std::string& err) {
     if (ranges.empty()) {
         err = "plan: no ranges";
@@ -79,6 +64,7 @@ inline bool validate_ranges(int64_t n_layers, const std::vector<SegmentRange>& r
                   std::to_string((long long) r.end) + ")";
             return false;
         }
+        if (!validate_range(n_layers, r.begin, r.end, err)) return false;
         at = r.end;
     }
     if (at != n_layers) {
@@ -89,14 +75,37 @@ inline bool validate_ranges(int64_t n_layers, const std::vector<SegmentRange>& r
     return true;
 }
 
-inline bool validate_range(int64_t n_layers, int64_t begin, int64_t end, std::string& err) {
-    if (n_layers < 2) {
-        err = "segment: the model has fewer than 2 layers";
-        return false;
+/// Cut points to ranges: cut i is the first layer of the stage after the first (as --layer-split K).  Each cut is
+/// at least 2 (layers 0 and 1 stay together: layer 1 carries the PLE), strictly increasing and below n_layers.  On
+/// failure `out` is left empty.  Empty cuts = the whole model in one range.
+inline bool plan_ranges(int64_t n_layers, const std::vector<int64_t>& cuts, std::vector<SegmentRange>& out, std::string& err) {
+    out.clear();
+    int64_t prev = 0;
+    for (size_t i = 0; i < cuts.size(); ++i) {
+        const int64_t cut = cuts[i];
+        if (cut < 2) {
+            err = "plan: cut " + std::to_string((long long) cut) + " leaves layer 1 (the PLE) without its head range; a cut is at least 2";
+            out.clear();
+            return false;
+        }
+        if (cut <= prev) {
+            err = "plan: cuts must be strictly increasing (" + std::to_string((long long) cut) + " after " +
+                  std::to_string((long long) prev) + ")";
+            out.clear();
+            return false;
+        }
+        if (cut >= n_layers) {
+            err = "plan: cut " + std::to_string((long long) cut) + " is not below the model's " +
+                  std::to_string((long long) n_layers) + " layers";
+            out.clear();
+            return false;
+        }
+        out.push_back({prev, cut});
+        prev = cut;
     }
-    if (begin < 0 || end > n_layers || begin >= end) {
-        err = "segment: range [" + std::to_string((long long) begin) + ", " + std::to_string((long long) end) +
-              ") is outside the model's " + std::to_string((long long) n_layers) + " layers";
+    out.push_back({prev, n_layers});
+    if (!validate_ranges(n_layers, out, err)) {
+        out.clear();
         return false;
     }
     return true;
@@ -136,6 +145,10 @@ struct SegmentStats {
     uint64_t session_bytes = 0;
     uint64_t handoff_bytes = 0;
     uint64_t ple_table_bytes = 0;
+    uint64_t embed_bytes = 0;           // NativeEmbed: mapped host memory, or VRAM when embed_in_vram
+    bool embed_in_vram = false;
+    uint64_t ple_workspace_bytes = 0;   // the PLE device buffers (embedding row + run scratch)
+    uint64_t host_pinned_bytes = 0;     // page-locked host memory this segment holds (handoff + a mapped embedding)
     uint64_t device_free_before = 0;
     uint64_t device_free_after_open = 0;
     uint64_t device_free_after_close = 0;
