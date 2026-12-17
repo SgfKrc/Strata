@@ -1,0 +1,174 @@
+// include/strata/program/segment.hpp - K-Strata P1.1: a single range of the model as its own object.
+//
+// A layer segment owns the state of one layer range [begin, end): its dense weights, its range-carved
+// session, the output head on the last range, and the local hand-off buffer the verify path will write its
+// residual into (or read from).  It never constructs, points at or calls another segment.  P1.1 delivers the
+// construction, destruction, resource accounting and hand-off buffer; prefill/verify wiring is the next work
+// package (P1.2/P1.3).  Head ranges (begin < 2) need the PLE table wiring and are refused for now.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace strata::program {
+
+struct SegmentRange {
+    int64_t begin = 0;   // first layer of the range (inclusive)
+    int64_t end = 0;     // one past the last layer
+};
+
+/// Cut points to ranges: cut i is the first layer of the stage after the first (as --layer-split K).  Each cut is
+/// at least 2 (layers 0 and 1 stay together: layer 1 carries the PLE), strictly increasing and below n_layers; the
+/// ranges then cover [0, n_layers) exactly.  Empty cuts = the whole model in one range.
+inline bool plan_ranges(int64_t n_layers, const std::vector<int64_t>& cuts, std::vector<SegmentRange>& out, std::string& err) {
+    out.clear();
+    int64_t prev = 0;
+    for (size_t i = 0; i < cuts.size(); ++i) {
+        const int64_t cut = cuts[i];
+        if (cut < 2) {
+            err = "plan: cut " + std::to_string((long long) cut) + " leaves layer 1 (the PLE) without its head range; a cut is at least 2";
+            return false;
+        }
+        if (cut <= prev) {
+            err = "plan: cuts must be strictly increasing (" + std::to_string((long long) cut) + " after " +
+                  std::to_string((long long) prev) + ")";
+            return false;
+        }
+        if (cut >= n_layers) {
+            err = "plan: cut " + std::to_string((long long) cut) + " is not below the model's " +
+                  std::to_string((long long) n_layers) + " layers";
+            return false;
+        }
+        out.push_back({prev, cut});
+        prev = cut;
+    }
+    out.push_back({prev, n_layers});
+    int64_t at = 0;
+    for (const SegmentRange& r : out) {
+        if (r.begin != at || r.end <= r.begin) {
+            err = "plan: the ranges do not tile [0, n_layers)";
+            return false;
+        }
+        at = r.end;
+    }
+    if (at != n_layers) {
+        err = "plan: the ranges do not cover the model's layers";
+        return false;
+    }
+    return true;
+}
+
+/// The same judgement for an explicit range list: no gap, no overlap, starts at 0 and ends at n_layers.
+inline bool validate_ranges(int64_t n_layers, const std::vector<SegmentRange>& ranges, std::string& err) {
+    if (ranges.empty()) {
+        err = "plan: no ranges";
+        return false;
+    }
+    int64_t at = 0;
+    for (const SegmentRange& r : ranges) {
+        if (r.begin != at) {
+            err = (r.begin < at ? "plan: ranges overlap (range starts at " : "plan: gap before range starting at ") +
+                  std::to_string((long long) r.begin) + ", the last ended at " + std::to_string((long long) at) + ")";
+            return false;
+        }
+        if (r.end <= r.begin) {
+            err = "plan: empty or reversed range [" + std::to_string((long long) r.begin) + ", " +
+                  std::to_string((long long) r.end) + ")";
+            return false;
+        }
+        at = r.end;
+    }
+    if (at != n_layers) {
+        err = "plan: the ranges cover [0, " + std::to_string((long long) at) + "), not the model's " +
+              std::to_string((long long) n_layers) + " layers (a plan for another model?)";
+        return false;
+    }
+    return true;
+}
+
+inline bool validate_range(int64_t n_layers, int64_t begin, int64_t end, std::string& err) {
+    if (n_layers < 2) {
+        err = "segment: the model has fewer than 2 layers";
+        return false;
+    }
+    if (begin < 0 || end > n_layers || begin >= end) {
+        err = "segment: range [" + std::to_string((long long) begin) + ", " + std::to_string((long long) end) +
+              ") is outside the model's " + std::to_string((long long) n_layers) + " layers";
+        return false;
+    }
+    return true;
+}
+
+/// A mapped, page-locked host buffer with the device address of the same bytes (cudaHostAllocMapped).  The verify
+/// hand-off of one window is `rows` tokens of `floats_per_row` floats (ModelGeometry's hand-off layout).
+class HandoffBuffer {
+public:
+    HandoffBuffer() = default;
+    ~HandoffBuffer();
+    HandoffBuffer(const HandoffBuffer&) = delete;
+    HandoffBuffer& operator=(const HandoffBuffer&) = delete;
+
+    /// Allocate and zero `rows * floats_per_row` floats.  False with `err` on a failed allocation (nothing kept).
+    bool allocate(int64_t floats_per_row, int64_t rows, std::string& err);
+    void close();
+    bool valid() const { return host_ != nullptr; }
+    float* host() const { return host_; }
+    float* device() const { return device_; }
+    int64_t rows() const { return rows_; }
+    int64_t floats_per_row() const { return floats_per_row_; }
+    uint64_t bytes() const { return (uint64_t) rows_ * (uint64_t) floats_per_row_ * sizeof(float); }
+
+private:
+    float* host_ = nullptr;
+    float* device_ = nullptr;
+    int64_t rows_ = 0;
+    int64_t floats_per_row_ = 0;
+};
+
+/// What one open segment holds (bytes), and the device free memory around its life.
+struct SegmentStats {
+    uint64_t weights_bytes = 0;
+    uint64_t dense_bytes = 0;
+    uint64_t head_bytes = 0;
+    uint64_t session_bytes = 0;
+    uint64_t handoff_bytes = 0;
+    uint64_t device_free_before = 0;
+    uint64_t device_free_after_open = 0;
+    uint64_t device_free_after_close = 0;
+};
+
+struct SegmentOptions {
+    std::string pack;                 // weight pack directory (index.txt ...)
+    std::string native_dense_gguf;    // --native-dense-gguf (the trunk GGUF)
+    std::string native_head_gguf;     // empty: native_dense_gguf
+    int device = 0;
+    int64_t layer_begin = 0;
+    int64_t layer_end = -1;           // -1: the model's n_layers
+    int64_t max_context = 4096;
+    int64_t handoff_rows = 8;         // windows up to T=8 (the first version's limit)
+};
+
+/// One layer range, alone: open() loads its weights and carves its session; close() releases everything.
+class LayerSegment {
+public:
+    LayerSegment();
+    ~LayerSegment();
+    LayerSegment(const LayerSegment&) = delete;
+    LayerSegment& operator=(const LayerSegment&) = delete;
+
+    bool open(const SegmentOptions& o, std::string& err);
+    void close();
+    bool is_open() const;
+    const SegmentStats& stats() const;
+    int64_t layer_begin() const;
+    int64_t layer_end() const;
+    const HandoffBuffer& handoff() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace strata::program
