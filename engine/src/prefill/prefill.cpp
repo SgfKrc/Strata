@@ -10429,15 +10429,19 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     for (int64_t i = c0 * K; i < t1 * K; ++i) seen[(size_t) ids_h[i]] = 1;
                     sum_sub_unique += (int64_t) std::count(seen.begin(), seen.end(), (uint8_t) 1);
                 }
+                int64_t flow_prefetched = 0, flow_unused = 0;
+                for (int32_t e = 0; e < NEr; ++e)
+                    if (pf_job[(size_t) e] >= 0) { ++flow_prefetched; if (cnt[(size_t) e] == 0) ++flow_unused; }
                 const char* kpath = fz_l ? "fused" : (fp16_l ? "fp16" : "mmq");
                 std::fprintf(flow_f, "{\"event\":\"lm_layer\",\"super\":%lld,\"layer\":%lld,\"rows\":%lld,"
                              "\"subchunks\":%lld,\"union\":%lld,\"sum_sub_unique\":%lld,\"resident\":%lld,"
-                             "\"streamed\":%lld,\"streamed_bytes\":%llu,\"groups\":%lld,\"kernel\":\"%s\","
-                             "\"r\":\"%s\",\"ms\":%.2f}\n",
+                             "\"streamed\":%lld,\"streamed_bytes\":%llu,\"groups\":%lld,\"prefetched\":%lld,"
+                             "\"prefetch_unused\":%lld,\"kernel\":\"%s\",\"r\":\"%s\",\"ms\":%.2f}\n",
                              (long long) lm_flow_sci, (long long) l, (long long) Sn,
                              (long long) ((Sn + Tsub - 1) / Tsub), (long long) uniq.size(), (long long) sum_sub_unique,
                              (long long) (lm_resident - flow_resident0), (long long) (lm_streamed - flow_streamed0),
                              (unsigned long long) (lm_bytes - flow_bytes0), (long long) (lm_groups - flow_groups0),
+                             (long long) flow_prefetched, (long long) flow_unused,
                              kpath, lb.r_dev ? "vram" : "host", ms_since(th0));
                 std::fflush(flow_f);
             }
