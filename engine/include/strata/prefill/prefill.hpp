@@ -296,6 +296,18 @@ public:
         stage_lb_ = layer_begin; stage_le_ = layer_end; next_ = next;
     }
 
+    /// K-Strata P1.2: this stage ends before the last layer with no successor object.  Each chunk's residual rows
+    /// (T x hc*n_embd floats) are copied to a pinned host buffer and handed to `fn`; the function runs on the
+    /// calling thread and must consume the rows before it returns (the buffer is reused by the next chunk).
+    /// `next` must stay null.  Set before `init`.  Only the chunk-major path is supported.
+    using ExternalHandoff = std::function<bool(const float* rows, int64_t count, int64_t pos0, std::string& err)>;
+    void set_external_handoff(ExternalHandoff fn) { ext_handoff_ = std::move(fn); }
+
+    /// K-Strata P1.2: a stage that starts after layer 0 with no previous Prefill object takes each chunk's rows
+    /// from this host buffer (`set_external_rows` before every run; the buffer must stay alive for the run).  A
+    /// stage after layer 0 with a null hand-in is refused at run time instead of embedding tokens itself.
+    void set_external_rows(const float* rows) { hand_in_ = rows; single_chunk_ = true; ext_rows_ = true; }
+
 #ifdef STRATA_WITH_LOOP
     /// CYCLIC LAYER SPLIT (a looped adapter with a stage boundary inside its recurrent core): `paths[s]` is stage s's
     /// prompt path (0 = the first) and `stage_begin[s]` its first layer.  A prompt's chunks then run the itinerary of
@@ -406,6 +418,8 @@ private:
     int64_t tap_first_ = 0, tap_cap_ = 0;
     float* tap_dev_ = nullptr;
     Prefill* next_ = nullptr;
+    ExternalHandoff ext_handoff_;       ///< set_external_handoff (K-Strata P1.2: no successor object)
+    bool ext_rows_ = false;              ///< hand_in_ came from set_external_rows: clear it after the run
     Prefill* helper_ = nullptr;         ///< set_stage_helper
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     int64_t stopped_at_ = -1;           ///< stop_at_chunk ended the last run after this many tokens (-1: it read all)

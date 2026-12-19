@@ -2704,7 +2704,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
 #endif
     if (stage_le_ < 0) stage_le_ = g.n_layers;
-    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
+    if (next_ != nullptr && ext_handoff_) {
+        err = "prefill: both a successor object and an external hand-off are set";
+        return false;
+    }
+    const bool has_out = next_ != nullptr || (bool) ext_handoff_;
+    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != has_out) {
         err = "prefill: the stage's layer range is wrong";
         return false;
     }
@@ -2722,9 +2727,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                 cyc_writes = true;
                 cyc_relays = cyc_relays || v.mprev_out;
             }
-    for (int b = 0; (next_ != nullptr || cyc_writes) && b < 2; ++b)
+    for (int b = 0; (next_ != nullptr || (bool) ext_handoff_ || cyc_writes) && b < 2; ++b)
 #else
-    for (int b = 0; next_ != nullptr && b < 2; ++b)
+    for (int b = 0; (next_ != nullptr || (bool) ext_handoff_) && b < 2; ++b)
 #endif
         if (!m.hand[b] && cudaHostAlloc((void**) &m.hand[b], (size_t) chunk * D * 4, cudaHostAllocPortable) != cudaSuccess) {
             err = "prefill: the layer split's hand-off buffers";
@@ -4558,6 +4563,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t forced = hand_in_ == nullptr ? std::exchange(force_chunk_, 0) : 0;
     const bool forced_single = force_single_, forced_planned = force_planned_;
     Impl& m = *impl_;
+    if (stage_lb_ > 0 && hand_in_ == nullptr) {
+        err = "prefill: this stage starts after layer 0 but has no previous stage's rows (hand_in is null)";
+        return false;
+    }
     const core::OnDevice on_device(m.device);
     // the stall report asks this stream (the one the waits below block on) whether its work is done (#5718 follow-up)
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
@@ -9166,6 +9175,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             hand_buf_ ^= 1;
             continue;   // the last stage reports the chunk (on_chunk)
         }
+        if (ext_handoff_) {
+            // K-Strata P1.2: the successor is not an object in this process.  Copy the chunk's residual rows to the
+            // pinned hand buffer and let the caller take them before the next chunk overwrites it.
+            float* h = m.hand[hand_buf_];
+            if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                err = std::string("prefill: the external hand-off: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            if (!ext_handoff_(h, T, p0, err)) return false;
+            hand_buf_ ^= 1;
+            continue;
+        }
         if (i8_count_on()) {   // STRATA_I8_COUNT=1: this chunk's entries by path (the counters restart for the next chunk)
             I8Count& c = i8_count();
             std::fprintf(stderr, "strata i8-count: chunk of %lld tokens: %lld layers reached the group walk, %lld on native_expert_i8; routed entries %lld, on native_expert_i8 %lld (%.2f %%), "
@@ -11205,9 +11227,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere (sm120_series.hpp prefill_layer_major_default: a layer split
     // reads 32K prompts 37-55% sooner chunk-major, owner's yes 2026-11-02; the single-card small-cache rule sets the variable itself)
 #ifdef STRATA_WITH_LOOP
-    if (hand_in_ == nullptr && impl_ && !strata::kernels::loop_adapter().loaded() &&
+    if (hand_in_ == nullptr && impl_ && !ext_handoff_ && !strata::kernels::loop_adapter().loaded() &&
 #else
-    if (hand_in_ == nullptr && impl_ &&
+    if (hand_in_ == nullptr && impl_ && !ext_handoff_ &&
 #endif
         strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026())) {
         const bool by_default = !lm_env_explicit();
@@ -11258,6 +11280,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     if (cyc_ != nullptr && cyc_stage_ == 0 && !loop_bypass_) return run_cyclic(tokens, n, pos0, err);
 #endif
     const bool body_ok = run_impl(tokens, n, pos0, err);
+    if (ext_rows_) {   // one-shot: the next chunk must be handed in again, a stale pointer is never reused
+        hand_in_ = nullptr;
+        single_chunk_ = false;
+        ext_rows_ = false;
+    }
 
     std::string drain_err;
     const bool drain_ok = drain_pipeline(drain_err);
