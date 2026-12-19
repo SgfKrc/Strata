@@ -9990,8 +9990,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
 
     // ---- one layer's experts over the super-chunk's Sn tokens
+    int64_t lm_flow_sci = 0;   // STRATA_LM_FLOW record's super-chunk index (set in the loop below)
     auto lm_experts = [&](int64_t l, int64_t Sn) -> bool {
         const auto th0 = Clock::now();
+        const int64_t flow_streamed0 = lm_streamed, flow_resident0 = lm_resident;
+        const int64_t flow_groups0 = lm_groups;
+        const uint64_t flow_bytes0 = lm_bytes;
         const int64_t rows = Sn * K;
         int32_t* idsw = lb.idsw_host;
         cudaMemcpyAsync(idsw, lb.ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
@@ -10408,6 +10412,36 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             core::progress_beat();
         }
         ms_experts += ms_since(th0);
+        // STRATA_LM_FLOW=<path|1>: one JSON line per layer and super-chunk after its expert pass.  This is the only
+        // per-layer traffic record of the layer-major walk (lm_prepare declines STRATA_PREFILL_DUMP_R_ALL).  The
+        // sets are the routed experts of each sub-chunk (tsub rows) and of the whole super-chunk (union).
+        if (const char* flow = std::getenv("STRATA_LM_FLOW"); flow != nullptr && flow[0] != '\0') {
+            static std::FILE* const flow_f = [flow]() -> std::FILE* {
+                return std::strcmp(flow, "1") == 0 ? stderr : std::fopen(flow, "a");
+            }();
+            if (flow_f != nullptr) {
+                const int64_t Tsub = std::max<int64_t>(1, tsub);
+                std::vector<uint8_t> seen((size_t) NEr, 0);
+                int64_t sum_sub_unique = 0;
+                for (int64_t c0 = 0; c0 < Sn; c0 += Tsub) {
+                    const int64_t t1 = std::min(Sn, c0 + Tsub);
+                    std::fill(seen.begin(), seen.end(), 0);
+                    for (int64_t i = c0 * K; i < t1 * K; ++i) seen[(size_t) ids_h[i]] = 1;
+                    sum_sub_unique += (int64_t) std::count(seen.begin(), seen.end(), (uint8_t) 1);
+                }
+                const char* kpath = fz_l ? "fused" : (fp16_l ? "fp16" : "mmq");
+                std::fprintf(flow_f, "{\"event\":\"lm_layer\",\"super\":%lld,\"layer\":%lld,\"rows\":%lld,"
+                             "\"subchunks\":%lld,\"union\":%lld,\"sum_sub_unique\":%lld,\"resident\":%lld,"
+                             "\"streamed\":%lld,\"streamed_bytes\":%llu,\"groups\":%lld,\"kernel\":\"%s\","
+                             "\"r\":\"%s\",\"ms\":%.2f}\n",
+                             (long long) lm_flow_sci, (long long) l, (long long) Sn,
+                             (long long) ((Sn + Tsub - 1) / Tsub), (long long) uniq.size(), (long long) sum_sub_unique,
+                             (long long) (lm_resident - flow_resident0), (long long) (lm_streamed - flow_streamed0),
+                             (unsigned long long) (lm_bytes - flow_bytes0), (long long) (lm_groups - flow_groups0),
+                             kpath, lb.r_dev ? "vram" : "host", ms_since(th0));
+                std::fflush(flow_f);
+            }
+        }
         return true;
     };
 
@@ -10436,6 +10470,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     }
 #endif
     for (size_t sci = 0; sci < supers.size(); ++sci) {
+        lm_flow_sci = (int64_t) sci;
         const std::vector<LmSub>& subs = supers[sci];
         int64_t Sn = 0;
         for (const LmSub& sb : subs) Sn = std::max(Sn, sb.t0 + sb.T);
