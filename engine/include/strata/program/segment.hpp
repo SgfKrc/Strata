@@ -13,6 +13,13 @@
 #include <string>
 #include <vector>
 
+namespace strata::core {
+struct ModelGeometry;
+class WeightTable;
+struct SessionState;
+class FileExpertSource;
+}  // namespace strata::core
+
 namespace strata::program {
 
 struct SegmentRange {
@@ -181,6 +188,15 @@ public:
     int64_t layer_begin() const;
     int64_t layer_end() const;
     const HandoffBuffer& handoff() const;
+
+    // P1.2 prompt-path accessors: a Prefill is built on a segment's weights, session, stream and expert source.
+    const strata::core::ModelGeometry& geometry() const;
+    const strata::core::WeightTable& weights() const;
+    strata::core::SessionState& session();
+    void* stream() const;
+    /// Map the expert rows through FileExpertSource (the GGUF-shard route; no resident slots).  Idempotent.
+    bool open_experts(std::string& err);
+    strata::core::FileExpertSource* experts() const;
 
 private:
     struct Impl;

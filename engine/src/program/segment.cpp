@@ -10,6 +10,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
+#include "strata/core/expert_source.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/weights.hpp"
@@ -118,6 +119,8 @@ struct LayerSegment::Impl {
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     uint64_t ple_table_bytes = 0;
+    core::ModelGeometry geom;   // the model file's geometry (open)
+    std::unique_ptr<core::FileExpertSource> experts;   // open_experts (P1.2)
     SegmentStats stats;
 };
 
@@ -129,6 +132,28 @@ const SegmentStats& LayerSegment::stats() const { return impl_->stats; }
 int64_t LayerSegment::layer_begin() const { return impl_->lb; }
 int64_t LayerSegment::layer_end() const { return impl_->le; }
 const HandoffBuffer& LayerSegment::handoff() const { return impl_->handoff; }
+const core::ModelGeometry& LayerSegment::geometry() const { return impl_->geom; }
+const core::WeightTable& LayerSegment::weights() const { return impl_->wt; }
+core::SessionState& LayerSegment::session() { return impl_->ss; }
+void* LayerSegment::stream() const { return (void*) impl_->stream; }
+core::FileExpertSource* LayerSegment::experts() const { return impl_ ? impl_->experts.get() : nullptr; }
+
+bool LayerSegment::open_experts(std::string& err) {
+    Impl& s = *impl_;
+    if (!s.open) {
+        err = "segment: open_experts on a segment that is not open";
+        return false;
+    }
+    if (s.experts) return true;
+    auto source = std::make_unique<core::FileExpertSource>();
+    source->set_gguf(s.opts.native_dense_gguf);
+    if (!source->open(s.opts.pack, s.geom.n_layers, s.geom.n_expert, err)) {
+        err = "segment: expert source: " + err;
+        return false;
+    }
+    s.experts = std::move(source);
+    return true;
+}
 
 bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
     Impl& s = *impl_;
@@ -193,6 +218,7 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
         return fail();
     }
     if (!kernels::cpu::expert_layout_load(o.pack, g.n_layers, g.n_expert, err)) return fail();
+    s.geom = g;
     core::NativeDense::apply_hc_q8_default(dense_shards);
     kernels::native_rope_set_enabled(true);
     kernels::native_qsa_indexer_set_enabled(true);
@@ -406,6 +432,7 @@ void LayerSegment::close() {
     s.ple_emb_host.clear();
     if (s.native_embed_set) { core::set_native_embed(nullptr); s.native_embed_set = false; }
     s.native_embed.reset();   // NativeEmbed owns its host / VRAM allocation: destroy it, do not reuse it
+    s.experts.reset();
     s.head.unload();
     s.dense.release();
     s.wt = core::WeightTable{};
