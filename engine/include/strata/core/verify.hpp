@@ -330,6 +330,9 @@ public:
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
+    /// Before init: linear text segments commit T=1 explicitly and snapshot immediately
+    /// after partial commit, before the next append can replace a rejected indexer block.
+    void set_segment_commit() { segment_commit_ = true; }
     /// Spec S2 (STRATA_UBTREE): commit the accepted tree path `path[0..n_keep-1]` (GDN + QSA KV/indexer + taps).
     bool commit_tree(const int32_t* path, int n_keep, std::string& err);
     /// R9700 (STRATA_R9700_Q4=1): commit an accepted T<=16 tree path `path[0..n_keep-1]`.
@@ -899,6 +902,8 @@ private:
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
+    bool self_commits(int T) const;
+    bool restore_indexer_spare(int keep, std::string& err);
     bool capture_commit_tree(std::string& err);
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     const cuda_provider::DeviceProviders* providers_ = nullptr;
@@ -938,6 +943,7 @@ private:
     float* ple_key_ = nullptr;   ///< STRATA_PLE_BATCH: the window rows' PLE key / value projections
     float* ple_val_ = nullptr;
     int last_t_ = 0;
+    bool segment_commit_ = false;
     int64_t last_pos0_ = 0;
     int32_t last_tokens_[strata::kernels::kVerifyLongT] = {};
     int64_t n_vocab_ = 0;

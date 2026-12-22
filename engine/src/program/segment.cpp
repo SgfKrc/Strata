@@ -10,6 +10,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
+#include "strata/core/on_device.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/verify.hpp"
@@ -96,9 +97,49 @@ void HandoffBuffer::close() {
     floats_per_row_ = 0;
 }
 
+// FileExpertSource needs the model-wide index to resolve shard offsets. Expose only
+// cache-less prefill reads and check the source layer before touching the mapping.
+class SegmentExperts final : public core::ExpertSource {
+public:
+    explicit SegmentExperts(SegmentRange range) : range_(range) {}
+
+    bool open(const SegmentOptions& opts, const core::ModelGeometry& g, std::string& err) {
+        files_.set_gguf(opts.native_dense_gguf);
+        if (!files_.open(opts.pack, g.n_layers, g.n_expert, err)) return false;
+        inputs_ = files_.model_inputs();
+        return true;
+    }
+    const uint8_t* blob(int64_t l, int64_t e) override {
+        return range_.contains(l) ? files_.blob(l, e) : nullptr;
+    }
+    const uint8_t* blob_stable(int64_t l, int64_t e) override {
+        return range_.contains(l) ? files_.blob_stable(l, e) : nullptr;
+    }
+    bool transient(int64_t l, int64_t e) const override {
+        return range_.contains(l) && files_.transient(l, e);
+    }
+    bool copy_blob(int64_t l, int64_t e, uint8_t* dst) override {
+        return range_.contains(l) && files_.copy_blob(l, e, dst);
+    }
+    bool copy_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) override {
+        for (size_t i = 0; i < n; ++i) if (!range_.contains(layers[i])) return false;
+        return files_.copy_blobs(layers, experts, dst, n);
+    }
+    bool warms() const override { return files_.warms(); }
+    void warm(int64_t l, const int64_t* experts, int64_t n) override {
+        if (range_.contains(l)) files_.warm(l, experts, n);
+    }
+    double cached_share(int64_t n) const override { return files_.cached_share(n); }
+    int64_t reads() const override { return files_.reads(); }
+
+private:
+    SegmentRange range_;
+    core::FileExpertSource files_;
+};
+
 struct LayerSegment::Impl {
     SegmentOptions opts;
-    int device = 0;
+    int device = -1;
     int64_t lb = 0, le = 0;
     bool open = false;
     void* weight_arena = nullptr;
@@ -113,14 +154,12 @@ struct LayerSegment::Impl {
     HandoffBuffer handoff;
     kernels::PleTable ple_table;   // head ranges only: the PLE table, kept open until close()
     std::unique_ptr<core::NativeEmbed> native_embed;   // head ranges only: embedding rows, read from the GGUF
-    bool native_embed_set = false;
-    bool dense_range_set = false;
     std::vector<float> ple_emb_host;
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     uint64_t ple_table_bytes = 0;
     core::ModelGeometry geom;   // the model file's geometry (open)
-    std::unique_ptr<core::FileExpertSource> experts;   // open_experts (P1.2)
+    std::unique_ptr<SegmentExperts> experts;
     SegmentStats stats;
 };
 
@@ -136,7 +175,10 @@ const core::ModelGeometry& LayerSegment::geometry() const { return impl_->geom; 
 const core::WeightTable& LayerSegment::weights() const { return impl_->wt; }
 core::SessionState& LayerSegment::session() { return impl_->ss; }
 void* LayerSegment::stream() const { return (void*) impl_->stream; }
-core::FileExpertSource* LayerSegment::experts() const { return impl_ ? impl_->experts.get() : nullptr; }
+core::ExpertSource* LayerSegment::experts() const { return impl_->experts.get(); }
+const core::NativeHead* LayerSegment::output_head() const {
+    return is_open() && impl_->head.loaded() ? &impl_->head : nullptr;
+}
 
 bool LayerSegment::open_experts(std::string& err) {
     Impl& s = *impl_;
@@ -145,9 +187,8 @@ bool LayerSegment::open_experts(std::string& err) {
         return false;
     }
     if (s.experts) return true;
-    auto source = std::make_unique<core::FileExpertSource>();
-    source->set_gguf(s.opts.native_dense_gguf);
-    if (!source->open(s.opts.pack, s.geom.n_layers, s.geom.n_expert, err)) {
+    auto source = std::make_unique<SegmentExperts>(SegmentRange{s.lb, s.le});
+    if (!source->open(s.opts, s.geom, err)) {
         err = "segment: expert source: " + err;
         return false;
     }
@@ -174,6 +215,10 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
         err = "segment: a head range [0,k) needs --ple-gguf (the PLE table)";
         return false;
     }
+    if (head && core::native_embed() != nullptr) {
+        err = "segment: another head owns the process-wide embedding";
+        return false;
+    }
     if (o.max_context <= 0 || o.max_context > 2147483647LL - 8) {
         err = "segment: --context must be positive and below 2^31";
         return false;
@@ -183,7 +228,6 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
         return false;
     }
     s.opts = o;
-    s.device = o.device;
     s.lb = lb;
     s.le = le;
     s.stats = SegmentStats{};
@@ -192,6 +236,7 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
         err = "segment: cudaSetDevice(" + std::to_string(o.device) + ") failed";
         return false;
     }
+    s.device = o.device;
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) s.stats.device_free_before = free_b;
     auto fail = [&]() -> bool {
@@ -267,8 +312,6 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
     s.weight_arena_bytes = wb;
     if (!s.wt.load(o.pack, s.weight_arena, wb, err, &skip)) return fail();
 
-    core::NativeDense::set_layer_range((int) lb, (int) le);
-    s.dense_range_set = true;
     if (!s.dense.load(dense_shards, s.wt, err, /*include_ple_key*/ false, lb, le)) return fail();
 
     if (le == g.n_layers) {
@@ -286,7 +329,6 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
         s.native_embed = std::make_unique<core::NativeEmbed>();
         if (!s.native_embed->load(dense_shards, g.n_embd, g.n_vocab, err)) return fail();
         core::set_native_embed(s.native_embed.get());
-        s.native_embed_set = true;
         kernels::PleIoOptions pio;
         pio.mode = kernels::PleIo::Mmap;   // the P0 configuration reads the table with --ple-io mmap
         if (!s.ple_table.open(o.ple_gguf, err, pio)) return fail();
@@ -383,6 +425,14 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
     }
     s.ss.ple.hist = s.ss.ple_hist;
     core::session_zero(s.ss, g, nullptr, (void*) s.stream);
+    // The native indexer writes block_pos only after the first full block.
+    for (int64_t j = 0; j < s.ss.qsa_alloc; ++j) {
+        auto& st = s.ss.qsa_states[s.ss.qsa_ord0 + j];
+        if (cudaMemsetAsync(st.idx_block_pos, 0, sizeof(*st.idx_block_pos), s.stream) != cudaSuccess) {
+            err = "segment: initializing the indexer position failed";
+            return fail();
+        }
+    }
     if (cudaStreamSynchronize(s.stream) != cudaSuccess) {
         cudaGetLastError();
         err = "segment: zeroing the session failed";
@@ -411,7 +461,8 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
 void LayerSegment::close() {
     if (!impl_) return;
     Impl& s = *impl_;
-    if (s.device >= 0 && cudaSetDevice(s.device) != cudaSuccess) (void) cudaGetLastError();
+    if (s.device < 0) return;
+    const core::OnDevice on_device(s.device);
     if (s.stream != nullptr) {
         cudaStreamSynchronize(s.stream);
         cudaStreamDestroy(s.stream);
@@ -430,7 +481,7 @@ void LayerSegment::close() {
     if (s.ple_emb_dev != nullptr) { cudaFree(s.ple_emb_dev); s.ple_emb_dev = nullptr; }
     if (s.ple_scratch != nullptr) { cudaFree(s.ple_scratch); s.ple_scratch = nullptr; }
     s.ple_emb_host.clear();
-    if (s.native_embed_set) { core::set_native_embed(nullptr); s.native_embed_set = false; }
+    if (s.native_embed && core::native_embed() == s.native_embed.get()) core::set_native_embed(nullptr);
     s.native_embed.reset();   // NativeEmbed owns its host / VRAM allocation: destroy it, do not reuse it
     s.experts.reset();
     s.head.unload();
@@ -440,10 +491,7 @@ void LayerSegment::close() {
         cudaFree(s.weight_arena);
         s.weight_arena = nullptr;
     }
-    if (s.dense_range_set) {
-        core::NativeDense::set_layer_range(-1, -1);
-        s.dense_range_set = false;
-    }
+    s.device = -1;
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) s.stats.device_free_after_close = free_b;
     s.stats.weights_bytes = 0;

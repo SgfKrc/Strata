@@ -2,14 +2,14 @@
 //
 // A layer segment owns the state of one layer range [begin, end): its dense weights, its range-carved
 // session, the output head on the last range, and the local hand-off buffer the verify path will write its
-// residual into (or read from).  It never constructs, points at or calls another segment.  P1.1 delivers the
-// construction, destruction, resource accounting and hand-off buffer; prefill/verify wiring is the next work
-// package (P1.2/P1.3).  A head range (begin == 0) also opens the PLE table and wires it; a range that starts at 1
+// residual into (or read from). It never constructs, points at or calls another segment.
+// A head range (begin == 0) also opens the PLE table and wires it; a range that starts at 1
 // (which no cut can produce) is refused.
 #pragma once
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -17,14 +17,64 @@ namespace strata::core {
 struct ModelGeometry;
 class WeightTable;
 struct SessionState;
-class FileExpertSource;
+class ExpertSource;
+class NativeHead;
 }  // namespace strata::core
 
 namespace strata::program {
 
+// A segment must retain its graph inputs until the caller decides the prefix.
+// Verifier::run alone can overwrite them, and Verifier::commit can replay twice.
+class WindowCursor {
+public:
+    explicit WindowCursor(int64_t pos) : pos_(pos) {}
+    int64_t position() const { return pos_; }
+    bool idle() const { return rows_ == 0; }
+    int64_t rows() const { return rows_; }
+    bool pending() const { return rows_ > 0; }
+
+    template<class Run>
+    bool verify(int64_t pos, size_t rows, size_t capacity, int64_t limit, Run run, std::string& err) {
+        if (rows_ || pos < 0 || pos != pos_ || pos >= limit || !rows || rows > capacity ||
+            rows > static_cast<uint64_t>(limit - pos)) {
+            err = "window: invalid position, width or pending state";
+            return false;
+        }
+        rows_ = -1;  // A failed GPU call leaves an unknown state. Require restore before reuse.
+        if (!run()) return false;
+        rows_ = static_cast<int64_t>(rows);
+        return true;
+    }
+
+    template<class Commit>
+    bool commit(int64_t pos, int keep, Commit apply, std::string& err) {
+        if (pos != pos_ || keep < 1 || keep > rows_) {
+            err = "window: stale decision or invalid keep count";
+            return false;
+        }
+        rows_ = -1;
+        if (!apply()) return false;
+        pos_ += keep;
+        rows_ = 0;
+        return true;
+    }
+
+private:
+    int64_t pos_, rows_ = 0;
+};
+
+// First input is already known. Each matching draft makes one more row committable.
+inline int greedy_keep(std::span<const int32_t> tokens, std::span<const int32_t> predictions) {
+    if (tokens.empty() || tokens.size() != predictions.size()) return 0;
+    size_t kept = 1;
+    while (kept < tokens.size() && predictions[kept - 1] == tokens[kept]) ++kept;
+    return static_cast<int>(kept);
+}
+
 struct SegmentRange {
     int64_t begin = 0;   // first layer of the range (inclusive)
     int64_t end = 0;     // one past the last layer
+    bool contains(int64_t layer) const { return begin <= layer && layer < end; }
 };
 
 /// Validate one range of a model with n_layers layers: it is inside the model, and layers 0 and 1 stay
@@ -194,9 +244,11 @@ public:
     const strata::core::WeightTable& weights() const;
     strata::core::SessionState& session();
     void* stream() const;
-    /// Map the expert rows through FileExpertSource (the GGUF-shard route; no resident slots).  Idempotent.
+    /// Own one file mapping and restrict reads to this segment's global layer range. Idempotent.
     bool open_experts(std::string& err);
-    strata::core::FileExpertSource* experts() const;
+    strata::core::ExpertSource* experts() const;
+    /// Only the open segment containing the final layer owns a projection.
+    const strata::core::NativeHead* output_head() const;
 
 private:
     struct Impl;
