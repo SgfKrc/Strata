@@ -1,0 +1,39 @@
+// Synchronous linear verification for a single open text segment. The serving
+// driver chains Verifiers directly and has no guard against a second pending run.
+#pragma once
+
+#include "strata/program/segment.hpp"
+#include "strata/core/device.hpp"
+#include "strata/core/verify.hpp"
+
+namespace strata::program {
+
+class SegmentWindow {
+public:
+    // The segment and pool outlive this object. Call on the segment's device.
+    // native_input is only for the in-process Verifier::set_next reference.
+    bool init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int64_t pos, std::string& err,
+              const HandoffBuffer* native_input = nullptr);
+    bool chain(SegmentWindow& tail, std::string& err);
+    // After restoring the session, including its indexer, outside a pending window.
+    bool resume(int64_t pos, std::string& err);
+    int64_t position() const { return cursor_.position(); }
+    bool verify(int64_t pos, std::span<const int32_t> tokens, std::span<const float> input,
+                std::span<int32_t> predictions, std::string& err);
+    // Only valid until commit. Packed [R for T][bo for T][inj for T].
+    std::span<const float> output() const;
+    bool copy_logits(int row, std::span<float> dst) const;
+    bool commit(int64_t pos, int keep, std::string& err);
+
+private:
+    LayerSegment* seg_ = nullptr;
+    const HandoffBuffer* native_input_ = nullptr;
+    SegmentWindow* next_ = nullptr;
+    WindowCursor cursor_{0};
+    std::vector<int32_t> residency_;
+    std::unique_ptr<core::DeviceArena> table_;
+    core::ExpertDispatch dispatch_;
+    core::Verifier ver_;
+};
+
+}  // namespace strata::program

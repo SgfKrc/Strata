@@ -1,159 +1,343 @@
-// src/program/segment_prefill.cpp - K-Strata P1.2 probe: one range's chunk-major prefill, with the rows of a
-// predecessor taken from a host buffer instead of a Prefill object (and handed to the next range the same way).
-//
-//   segment_prefill_probe --pack DIR --native-dense-gguf FILE --ple-gguf FILE --cut 20 --chunk 4 --n 5
-//   (--cut 0 = the whole model in one range; a cut K = [0,K) + [K,40)).
-//
-// The expert source is FileExpertSource (GGUF shards); the expert cache and host-residency table are null
-// (no resident slots).  STRATA_PREFILL_LAYER_MAJOR and STRATA_PREFILL_CPU_SHARE are forced to 0 here.
-#include "strata/program/segment.hpp"
+// K-Strata P1.2. Default: dump one ordinary prefill. --check: compare whole,
+// native split and external handoff in sequence. --windows checks linear commits.
+#include "segment_probe.hpp"
+#include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/device.hpp"
+#include "strata/core/native_head.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/prefill/prefill.hpp"
-#include "strata/core/expert_source.hpp"
-#include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
-#include <memory>
-#include <string>
-#include <vector>
+#include <fstream>
+#include <span>
+#include <stdexcept>
+#include <string_view>
 
+namespace {
 namespace core = strata::core;
+namespace parity = strata::program::parity;
+using strata::prefill::Prefill;
+using strata::program::LayerSegment;
+using strata::program::SegmentOptions;
+using parity::fail;
+using parity::Result;
+using parity::Path;
 
-static void usage() {
+struct Options {
+    SegmentOptions base;
+    int64_t cut = -1, chunk = 512;
+    std::vector<int64_t> ids;
+    std::string dump;
+    bool check = false;
+    bool windows = false;
+};
+
+void usage() {
     std::fprintf(stderr, "usage: segment_prefill_probe --pack DIR --native-dense-gguf FILE --ple-gguf FILE "
-                         "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N]\n");
+                         "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N] [--check | --windows]\n");
 }
 
-static unsigned long long fnv1a(const void* data, size_t bytes) {
-    const unsigned char* p = (const unsigned char*) data;
-    unsigned long long h = 1469598103934665603ull;
-    for (size_t i = 0; i < bytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
+template<class T> T number(std::string_view s) {
+    T v{};
+    const auto end = s.data() + s.size();
+    const auto result = std::from_chars(s.data(), end, v);
+    if (result.ec != std::errc{} || result.ptr != end || v < 0) throw std::invalid_argument("invalid decimal argument");
+    return v;
+}
+
+Options parse(int argc, char** argv) {
+    Options o;
+    int64_t n = -1;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view key = argv[i];
+        if (key == "--help" || key == "-h") { usage(); std::exit(0); }
+        if (key == "--check") { o.check = true; continue; }
+        if (key == "--windows") { o.windows = true; continue; }
+        if (++i == argc) throw std::invalid_argument("missing option value");
+        const char* value = argv[i];
+        if (key == "--pack") o.base.pack = value;
+        else if (key == "--native-dense-gguf") o.base.native_dense_gguf = value;
+        else if (key == "--ple-gguf") o.base.ple_gguf = value;
+        else if (key == "--device") o.base.device = number<int>(value);
+        else if (key == "--chunk") o.chunk = number<int64_t>(value);
+        else if (key == "--cut") o.cut = number<int64_t>(value);
+        else if (key == "--n") n = number<int64_t>(value);
+        else if (key == "--dump") o.dump = value;
+        else if (key == "--tokens") {
+            std::string_view list = value;
+            for (;;) {
+                const auto comma = list.find(',');
+                o.ids.push_back(number<int64_t>(list.substr(0, comma)));
+                if (comma == list.npos) break;
+                list.remove_prefix(comma + 1);
+            }
+        } else throw std::invalid_argument("unknown argument " + std::string(key));
+    }
+    if (o.windows && (o.check || !o.cut || !o.dump.empty() || o.chunk != 512))
+        throw std::invalid_argument("--windows needs a split and the default chunk, without --dump or --check");
+    if (o.base.pack.empty() || o.base.native_dense_gguf.empty() || o.base.ple_gguf.empty() || (o.check && !o.cut))
+        throw std::invalid_argument("model paths and a valid cut are required (--check needs a split)");
+    std::vector<strata::program::SegmentRange> plan;
+    std::string err;
+    if (o.cut && !strata::program::plan_ranges(core::kCompiledGeometry.n_layers, {o.cut}, plan, err))
+        throw std::invalid_argument(err);
+    if (o.ids.empty()) o.ids = {785, 2701, 9030, 525, 504};
+    const auto period = (int64_t) o.ids.size();
+    if (n < 0) n = period;
+    if (n <= 0 || n > o.base.max_context || o.chunk <= 0 || o.chunk > o.base.max_context)
+        throw std::invalid_argument("prompt or chunk outside segment context");
+    o.ids.resize((size_t) n);
+    for (int64_t i = period; i < n; ++i) o.ids[i] = o.ids[i % period];
+    return o;
+}
+
+// Keep the original --dump checksum (including its historical offset basis).
+uint64_t checksum(const std::vector<float>& v) {
+    uint64_t h = 1469598103934665603ull;
+    for (auto b : std::as_bytes(std::span(v))) h = (h ^ (uint8_t) b) * 1099511628211ull;
     return h;
 }
 
-int main(int argc, char** argv) {
-    strata::program::SegmentOptions base;
-    int64_t cut = -1;
-    int64_t chunk = 512;
-    int64_t want_n = 0;
-    std::string dump;
-    std::vector<int64_t> tokens;
-    for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
-        auto next = [&]() -> const char* {
-            if (i + 1 >= argc) { usage(); std::exit(2); }
-            return argv[++i];
+}  // namespace
+namespace strata::program::parity {
+// The checkpoint packs by local ordinal. Re-key by actual source layer, excluding
+// the spare QSA of a GDN-only range and the unused PLE allocation on the tail.
+bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, std::string& err) {
+    const auto& g = seg.geometry();
+    const auto& ss = seg.session();
+    const int64_t n = (int64_t) ids.size();
+    core::ConversationStateSizes z;
+    core::ConversationCheckpoint cp;
+    cp.ids.reserve(ids.size());
+    for (auto id : ids) cp.ids.push_back(static_cast<int32_t>(id));
+    if (!core::conversation_session_sizes(g, ss, z, err) ||
+        !core::conversation_checkpoint_save(cp, ss, g, err)) return false;
+    core::conversation_checkpoint_join(cp.gdn.data());
+    if (!core::conversation_checkpoint_validate(cp, ss, g, err)) return false;
+    size_t gi = 0, qi = 0;
+    for (int64_t l = seg.layer_begin(); l < seg.layer_end(); ++l) {
+        auto add = [&](const char* name, const uint8_t* p, size_t len) {
+            out.state.push_back({l, name, {p, p + len}});
         };
-        if (a == "--pack") base.pack = next();
-        else if (a == "--native-dense-gguf") base.native_dense_gguf = next();
-        else if (a == "--ple-gguf") base.ple_gguf = next();
-        else if (a == "--device") base.device = std::atoi(next());
-        else if (a == "--chunk") chunk = std::atoll(next());
-        else if (a == "--cut") cut = std::atoll(next());
-        else if (a == "--n") want_n = std::atoll(next());
-        else if (a == "--dump") dump = next();
-        else if (a == "--tokens") {
-            std::string s = next();
-            size_t at = 0;
-            while (at <= s.size()) {
-                size_t e = s.find(',', at);
-                if (e == std::string::npos) e = s.size();
-                const std::string one = s.substr(at, e - at);
-                if (!one.empty()) tokens.push_back(std::strtoll(one.c_str(), nullptr, 10));
-                at = e + 1;
-            }
-        } else if (a == "--help" || a == "-h") { usage(); return 0; }
-        else { std::fprintf(stderr, "segment_prefill_probe: unknown argument %s\n", a.c_str()); return 2; }
+        if (l == 1) {
+            if (!ss.ple.ready() || cp.ple.empty() || ss.ple_prev[0] != (n < 2 ? -1 : ids[n - 2]) ||
+                ss.ple_prev[1] != ids.back()) return fail(err, "inconsistent PLE history or previous IDs");
+            add("ple", cp.ple.data(), cp.ple.size());
+            add("ple_prev", reinterpret_cast<const uint8_t*>(ss.ple_prev), sizeof(ss.ple_prev));
+        }
+        if (!core::is_qsa_layer(g, l)) {
+            if (gi >= (size_t) ss.gdn_alloc) return fail(err, "missing GDN layer");
+            const size_t bytes = z.gdn / ss.gdn_alloc;
+            add("gdn", cp.gdn.data() + gi * bytes, bytes);
+            ++gi;
+            continue;
+        }
+        if (qi >= (size_t) ss.qsa_alloc) return fail(err, "missing QSA layer");
+        const auto& st = ss.qsa_states[ss.qsa_ord0 + qi];
+        if (st.kv_mode || st.shared_kv || core::qsa_kv_format(st) != strata::kernels::kKvF16)
+            return fail(err, "segment comparison requires non-streamed FP16 KV");
+        core::ConversationKv kv;
+        if (!core::conversation_kv_save(kv, st, g, n, true, err)) return false;
+        for (const auto* pool : {&kv.k, &kv.v}) {
+            out.state.push_back({l, pool == &kv.k ? "K" : "V", {}});
+            if (!parity::live_kv(*pool, kv, n, out.state.back().bytes, err)) return false;
+        }
+        out.state.push_back({l, "pooled", std::vector<uint8_t>(kv.pooled.size())});
+        if (!kv.pooled.read(out.state.back().bytes.data(), 0, kv.pooled.size())) return fail(err, "missing pooled rows");
+        add("tail", cp.tails.data() + qi * z.tail, z.tail);
+        add("dead", cp.dead.data() + qi * z.dead, z.dead);
+        add("block_pos", cp.block_pos.data() + qi * z.block_pos, z.block_pos);
+        ++qi;
     }
-    if (base.pack.empty() || base.native_dense_gguf.empty() || base.ple_gguf.empty() || cut < 0 || chunk <= 0) {
-        usage();
-        return 2;
-    }
-    if (tokens.empty()) tokens = {785, 2701, 9030, 525, 504};   // the audit's five fixed ids
-    const int64_t n = want_n > 0 ? want_n : (int64_t) tokens.size();
-    if (n <= 0) { std::fprintf(stderr, "segment_prefill_probe: empty prompt\n"); return 2; }
-    std::vector<int64_t> ids((size_t) n);
-    for (int64_t i = 0; i < n; ++i) ids[(size_t) i] = tokens[(size_t) (i % (int64_t) tokens.size())];
+    return gi == (size_t) ss.gdn_alloc || fail(err, "unexpected GDN layer count");
+}
 
-    // Deterministic, cache-less chunk-major path (the audit's fixed settings).
+}  // namespace strata::program::parity
+namespace {
+// Use the serving driver's native final mix and projection, with the last prompt row consumed once.
+bool project(LayerSegment& last, Result& out, std::string& err) {
+    const auto* head = last.output_head();
+    const auto* wo = last.weights().find("output.weight");
+    if (!head || !wo || wo->ne1 <= 0) return fail(err, "missing output head");
+    const auto stream = static_cast<cudaStream_t>(last.stream());
+    const auto& block = last.session().block;
+    const auto& rows = out.output;
+    out.logits.resize((size_t) wo->ne1);
+    const auto bytes = out.logits.size() * sizeof(float);
+    core::DeviceArena dev(bytes, head->device());
+    if (cudaMemcpyAsync(block.R, rows.data.data() + (rows.n - 1) * rows.width, rows.width * sizeof(float),
+                        cudaMemcpyHostToDevice, stream) != cudaSuccess) return fail(err, "last row upload failed");
+    if (!core::lm_head_mix(last.weights(), last.geometry(), block, stream, err) ||
+        !head->run(block.mixed, static_cast<float*>(dev.base()), stream, err)) return false;
+    if (cudaMemcpyAsync(out.logits.data(), dev.base(), bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) return fail(err, "logits copy failed");
+    return out.predict(err);
+}
+
+// Finish both Prefills before dropping a segment. Check the surviving mapping with
+// a real copy, as a pointer comparison alone cannot detect a prematurely closed view.
+bool check_close(LayerSegment& drop, LayerSegment& keep, std::string& err) {
+    auto* src = keep.experts();
+    const int64_t layer = keep.layer_begin();
+    std::vector<uint8_t> before((size_t) strata::kernels::cpu::expert_layout().blob_bytes(layer));
+    auto after = before;
+    if (before.empty() || !src->copy_blob(layer, 0, before.data())) return fail(err, "expert read before close");
+    const auto* embed = core::native_embed();
+    drop.close();
+    drop.close();
+    if (drop.is_open() || drop.experts() || drop.stream() || drop.handoff().valid() || drop.output_head() ||
+        !keep.is_open() || !keep.stream() || !keep.handoff().valid() || keep.experts() != src ||
+        !keep.open_experts(err) || keep.experts() != src ||
+        (keep.layer_begin() == 0 ? (!embed || core::native_embed() != embed) : core::native_embed() != nullptr) ||
+        !src->copy_blob(layer, 0, after.data()) || before != after)
+        return fail(err, "segment isolation failed after closing layer " + std::to_string(drop.layer_begin()));
+    return true;
+}
+
+bool run(const Options& o, Path path, Result& out, std::string& err) {
+    const int64_t n = (int64_t) o.ids.size();
+    const bool split = path != Path::Whole;
+    LayerSegment head, tail;
+    auto open = [&](LayerSegment& seg, int64_t lo, int64_t hi) {
+        SegmentOptions opts = o.base;
+        opts.layer_begin = lo;
+        opts.layer_end = hi;
+        return seg.open(opts, err) && seg.open_experts(err);
+    };
+    if (!open(head, 0, split ? o.cut : -1) || (split && !open(tail, o.cut, -1))) return false;
+    for (auto id : o.ids) if (id >= head.geometry().n_vocab) return fail(err, "token outside the embedding");
+    if (split && (head.experts() == tail.experts() || head.experts()->blob(o.cut, 0) ||
+                  tail.experts()->blob(o.cut - 1, 0))) return fail(err, "expert ownership violation");
+    {
+        Prefill first, second;
+        auto& last = split ? second : first;
+        first.set_stage(0, head.layer_end(), path == Path::Native ? &second : nullptr);
+        if (split) second.set_stage(o.cut, -1, nullptr);
+        if (path == Path::External) {
+            first.set_external_handoff([&](const float* rows, int64_t count, int64_t pos, std::string& e) {
+                if (pos != out.output.next || count <= 0 || count != std::min(o.chunk, n - pos))
+                    return fail(e, "non-contiguous external handoff");
+                second.set_external_rows(rows, n <= o.chunk);
+                return second.run(o.ids.data() + pos, count, pos, e);
+            });
+        }
+        auto init = [&](Prefill& p, LayerSegment& s) {
+            return p.init(s.weights(), s.geometry(), s.session(), s.experts(), nullptr, nullptr, o.chunk, s.stream(), err);
+        };
+        if (!init(first, head) || (split && !init(second, tail))) return false;
+        auto record = [](parity::Rows& rows) {
+            return [&rows](const float* r, int64_t count, int64_t pos, std::string& e) {
+                return rows.append(pos, count, [r](float* dst, size_t bytes) {
+                    return cudaMemcpy(dst, r, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+                }, e);
+            };
+        };
+        last.on_chunk = record(out.output);
+        if (o.check) {
+            last.observe_before_layer = o.cut;
+            last.on_layer_rows = record(out.boundary);
+        }
+        // Only the external path re-enters the head at nonzero positions. Keep the
+        // original single/multi-chunk property identical across all three paths.
+        const int64_t step = o.check && path == Path::External ? o.chunk : n;
+        for (int64_t pos = 0; pos < n; pos += step) {
+            const auto count = std::min(step, n - pos);
+            first.force_chunk(o.chunk, n <= o.chunk, false);
+            if (!first.run(o.ids.data() + pos, count, pos, err)) return false;
+            if (out.output.next != pos + count || (o.check && out.boundary.next != pos + count))
+                return fail(err, "incomplete chunk at " + std::to_string(pos));
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) return fail(err, "prefill sync failed");
+        auto actual = [&](const Prefill& p) {
+            const auto& s = p.stats();
+            return s.chunk_major_rows == n && s.tokens == n && s.chunks == (n + o.chunk - 1) / o.chunk &&
+                   !s.experts_cpu && !s.experts_resident;
+        };
+        if (!actual(first) || !actual(last)) return fail(err, "unexpected prefill mode, rows or expert placement");
+    }
+    if (!out.complete(err)) return false;
+    if (!o.check) return true;
+    // In both split paths capture the survivor only AFTER closing the other stage.
+    // The native chain drops its tail first, so put the head's records back in source order.
+    if (path == Path::Native) {
+        if (!capture(tail, o.ids, out, err) || !project(tail, out, err) || !check_close(tail, head, err)) return false;
+        const auto split_at = out.state.size();
+        if (!capture(head, o.ids, out, err)) return false;
+        std::rotate(out.state.begin(), out.state.begin() + split_at, out.state.end());
+    } else {
+        if (!capture(head, o.ids, out, err)) return false;
+        if (split && (!check_close(head, tail, err) || !capture(tail, o.ids, out, err))) return false;
+        if (!project(split ? tail : head, out, err)) return false;
+    }
+    // One GDN image per recurrent layer, K/V and four indexer arrays per QSA, plus PLE and its two IDs.
+    const auto& g = core::kCompiledGeometry;
+    if (out.state.size() != (size_t) (g.n_gdn_layers() + 6 * g.n_qsa_layers() + 2))
+        return fail(err, "incomplete source-layer state");
+    return true;
+}
+
+void fixed_settings() {
+    for (auto key : {"STRATA_PREFILL_LAYER_MAJOR", "STRATA_PREFILL_CPU_SHARE", "STRATA_PF_R16",
+                     "STRATA_CKPT_ASYNC", "STRATA_ROPE_TABLE", "STRATA_KVA"}) {
 #if defined(_WIN32)
-    _putenv_s("STRATA_PREFILL_LAYER_MAJOR", "0");
-    _putenv_s("STRATA_PREFILL_CPU_SHARE", "0");
+        const int rc = _putenv_s(key, "0");
 #else
-    setenv("STRATA_PREFILL_LAYER_MAJOR", "0", 1);
-    setenv("STRATA_PREFILL_CPU_SHARE", "0", 1);
+        const int rc = setenv(key, "0", 1);
 #endif
+        if (rc != 0) throw std::runtime_error(std::string("cannot set ") + key);
+    }
+}
+}  // namespace
 
-    const core::ModelGeometry& g = core::kCompiledGeometry;
-    const int64_t D = (int64_t) g.hc * g.n_embd;   // floats per residual row
-    std::vector<float> out((size_t) (n * D), 0.0f);
-
-    strata::program::LayerSegment head, tail;
-    std::string err;
-    base.layer_begin = 0;
-    base.layer_end = cut == 0 ? g.n_layers : cut;
-    if (!head.open(base, err)) {
-        std::printf("{\"event\":\"prefill\",\"ok\":false,\"error\":\"%s\"}\n", err.c_str());
-        return 1;
+int main(int argc, char** argv) try {
+    const auto o = parse(argc, argv);
+    fixed_settings();
+    if (o.windows) {
+        parity::check_windows(o.base, o.cut, o.ids);
+        return 0;
     }
-    const bool split = cut != 0;
-    if (split) {
-        strata::program::SegmentOptions to = base;
-        to.layer_begin = cut;
-        to.layer_end = -1;
-        if (!tail.open(to, err)) { std::printf("tail open: %s\n", err.c_str()); return 1; }
-    }
-    if (!head.open_experts(err)) { std::printf("experts: %s\n", err.c_str()); return 1; }
-    strata::core::FileExpertSource* src = head.experts();
-
-    strata::prefill::Prefill first, second;
-    if (split) {
-        second.set_stage(cut, -1, nullptr);
-        // The callback hands the host rows of one chunk to the tail: no Prefill object points at another.
-        first.set_external_handoff([&](const float* rows, int64_t count, int64_t pos0, std::string& e) {
-            second.set_external_rows(rows);
-            return second.run(ids.data() + pos0, count, pos0, e);
-        });
-    }
-    first.set_stage(0, cut == 0 ? -1 : cut, nullptr);
-    auto init_pf = [&](strata::prefill::Prefill& p, strata::program::LayerSegment& s) {
-        return p.init(s.weights(), s.geometry(), s.session(), src, nullptr, nullptr, chunk, s.stream(), err);
-    };
-    if (!init_pf(first, head) || (split && !init_pf(second, tail))) {
-        std::printf("prefill init: %s\n", err.c_str());
-        return 1;
-    }
-    strata::prefill::Prefill& last = split ? second : first;
-    last.on_chunk = [&](const float* R, int64_t T, int64_t pos0, std::string& e) {
-        if (pos0 < 0 || T <= 0 || pos0 + T > n) { e = "on_chunk: position out of range"; return false; }
-        if (cudaMemcpy(out.data() + pos0 * D, R, (size_t) (T * D) * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
-            e = "on_chunk: copy failed";
-            return false;
+    const auto& g = core::kCompiledGeometry;
+    const int64_t n = (int64_t) o.ids.size();
+    const auto execute = [&](Path path, const Result* ref = nullptr) {
+        Result result(n, o.chunk, g.hc_dim(), o.check);
+        std::string err;
+        if (!run(o, path, result, err) || (ref && !parity::compare(*ref, result, err))) {
+            const char* name = path == Path::Whole ? "whole" : path == Path::Native ? "native" : "external";
+            throw std::runtime_error(std::string(name) + ": " + err);
         }
-        return true;
+        return result;
     };
-
-    if (!first.run(ids.data(), n, 0, err)) {
-        std::printf("prefill run: %s\n", err.c_str());
-        return 1;
+    auto result = execute(o.check || !o.cut ? Path::Whole : Path::External);
+    if (o.check) {
+        execute(Path::Native, &result);
+        execute(Path::External, &result);
     }
-    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("prefill sync failed\n"); return 1; }
-
-    if (!dump.empty()) {
-        std::FILE* f = std::fopen(dump.c_str(), "wb");
-        if (f == nullptr || std::fwrite(out.data(), sizeof(float), out.size(), f) != out.size()) {
-            std::printf("cannot write %s\n", dump.c_str());
-            if (f) std::fclose(f);
-            return 1;
-        }
-        std::fclose(f);
+    const auto& data = result.output.data;
+    if (!o.dump.empty()) {
+        std::ofstream file(o.dump, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(data.data()), data.size() * sizeof(float));
+        file.close();
+        if (!file) throw std::runtime_error("cannot write " + o.dump);
     }
-    std::printf("{\"event\":\"prefill\",\"ok\":true,\"cut\":%lld,\"chunk\":%lld,\"n\":%lld,\"hlen\":%llu}\n",
-                (long long) cut, (long long) chunk, (long long) n,
-                (unsigned long long) fnv1a(out.data(), out.size() * sizeof(float)));
-    std::fflush(stdout);
+    std::printf("{\"event\":\"prefill\",\"ok\":true,\"cut\":%lld,\"chunk\":%lld,\"n\":%lld,\"hlen\":%llu,"
+                "\"mode\":\"chunk_major\",\"checked\":%s,\"chunks\":%lld,\"layers\":%lld",
+                (long long) o.cut, (long long) o.chunk, (long long) n, (unsigned long long) checksum(data),
+                o.check ? "true" : "false", (long long) ((n + o.chunk - 1) / o.chunk), (long long) g.n_layers);
+    if (o.check) std::printf(",\"boundary_rows\":%lld,\"state_tensors\":%zu,\"vocab\":%zu,\"greedy\":%lld",
+                             (long long) result.boundary.next, result.state.size(), result.logits.size(), (long long) result.greedy);
+    std::puts("}");
     return 0;
+} catch (const std::invalid_argument& e) {
+    usage();
+    std::fprintf(stderr, "%s\n", e.what());
+    return 2;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "segment_prefill_probe: %s\n", e.what());
+    std::puts("{\"ok\":false}");
+    return 1;
 }

@@ -1830,6 +1830,10 @@ void Verifier::set_loop_cd_in_thinking(bool in_thinking) {
 }
 
 #endif
+bool Verifier::self_commits(int T) const {
+    return T == 1 && !segment_commit_ && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT();
+}
+
 // ================================ THE WINDOW, AS CAPTURED ================================
 //
 // Plan v0.3 P6 (split window): with `groups_ == 2` the window's tokens are cut into two groups A = [0, T/2 up) and
@@ -1861,7 +1865,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
-    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit();   // see Verifier::commit
+    const bool self_commit = !batch_rec_ && self_commits(T);
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
     // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,
@@ -6258,6 +6262,31 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
 #endif
 }
 
+// For linear text the indexer appends with pos_base=0. Replaying a full block already
+// publishes its spare. If only rejected tokens completed a block, replay never touches
+// the old spare, now occupied by a rejected key. Restore it as checkpoint_restore does.
+bool Verifier::restore_indexer_spare(int keep, std::string& err) {
+    const int64_t block = shapes_of(*g_).idx_block;
+    const int64_t row = (last_pos0_ + keep) / block;
+    if (row != last_pos0_ / block || row == (last_pos0_ + last_t_) / block) return true;
+    // One of the four trailing mapped words, outside the graph's [keep, last, positions] input.
+    auto* pos = h_commit_ + 2 + max_t_;
+    *pos = (int32_t) (row == 0 ? 0 : (row - 1) * block);
+    int64_t qi = ss_->qsa_ord0;
+    for (int64_t layer = lb_; layer < le_; ++layer) {
+        if (!is_qsa_layer(*g_, layer)) continue;
+        const auto& st = ss_->qsa_states[qi++];
+        if (row >= st.idx_pooled_rows ||
+            cudaMemcpyAsync(st.idx_pooled + row * g_->idx_key_dim, st.idx_dead, g_->idx_key_dim * sizeof(float),
+                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+            cudaMemcpyAsync(st.idx_block_pos, pos, sizeof(*pos), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "verify: cannot restore segment indexer after partial commit";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Verifier::commit(int n_keep, std::string& err) {
 #if defined(STRATA_GPU_METAL)
     return strata::metal_engine::window_commit(metal_, n_keep, err);
@@ -6269,7 +6298,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
-    if (last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT()) {
+    if (self_commits(last_t_)) {
         // a one-token window has advanced the state itself (record_window): no commit graph. (Not with STRATA_QFUSE: its windows
         // do not self-commit, see `self_commit` there - skipping the commit here left the GDN state and the indexer tail one token behind.)
     } else {
@@ -6297,6 +6326,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
         if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+        if (segment_commit_ && n_keep < last_t_ && !restore_indexer_spare(n_keep, err)) return false;
         // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
         // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
         // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
@@ -6331,8 +6361,7 @@ bool Verifier::commit_deferred() const {
     return false;   // the Metal window keeps its own bookkeeping: never dropped
 #else
     if (last_t_ < 1) return false;
-    const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT();   // as commit() above
-    return !self && (next_ == nullptr || next_->commit_deferred());
+    return !self_commits(last_t_) && (next_ == nullptr || next_->commit_deferred());
 #endif
 }
 

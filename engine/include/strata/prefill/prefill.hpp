@@ -35,6 +35,7 @@ namespace strata::prefill {
 struct PrefillStats {
     int64_t tokens = 0;
     int64_t chunks = 0;
+    int64_t chunk_major_rows = 0;    ///< rows actually completed by run_impl
     double ms_total = 0;
     double ms_experts_host = 0;     ///< host time staging non-resident experts
     int64_t experts_streamed = 0;   ///< expert blobs copied host -> device
@@ -244,6 +245,10 @@ public:
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
+    /// Diagnostic only. Unlike a drafter tap this observes all FP32 streams at a chosen
+    /// chunk-major layer input, including any handoff upload. Same lifetime as on_chunk.
+    int64_t observe_before_layer = -1;
+    decltype(on_chunk) on_layer_rows;
     /// DFlash2 prompt taps (CUDA / HIP, single stage): before `run`, ask for the completed output of each layer in `layers` (zero-based; the
     /// mean of the hc streams) for the prompt rows at positions >= `first_pos`, at most `cap_rows` rows per chunk (a staging buffer of
     /// cap_rows x layers x n_embd floats is allocated at the first chunk).  After each chunk that has such rows, on_taps(taps
@@ -305,8 +310,15 @@ public:
 
     /// K-Strata P1.2: a stage that starts after layer 0 with no previous Prefill object takes each chunk's rows
     /// from this host buffer (`set_external_rows` before every run; the buffer must stay alive for the run).  A
-    /// stage after layer 0 with a null hand-in is refused at run time instead of embedding tokens itself.
-    void set_external_rows(const float* rows) { hand_in_ = rows; single_chunk_ = true; ext_rows_ = true; }
+    /// stage after layer 0 requires new rows for every call. single_chunk describes the entire prompt.
+    void set_external_rows(const float* rows, bool single_chunk = true) {
+        hand_in_ = rows;
+        hand_ev_ = nullptr;
+        hand_pieces_ = 0;
+        single_chunk_ = single_chunk;
+        pipe_chunked_ = false;
+        ext_rows_ = true;
+    }
 
 #ifdef STRATA_WITH_LOOP
     /// CYCLIC LAYER SPLIT (a looped adapter with a stage boundary inside its recurrent core): `paths[s]` is stage s's

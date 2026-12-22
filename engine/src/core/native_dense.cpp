@@ -40,10 +40,11 @@ uint64_t alloc_bytes(uint64_t bytes) {
     return bytes < kSmallAlloc ? bytes : (bytes + kAllocGranule - 1) / kAllocGranule * kAllocGranule;
 }
 int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
-bool in_range(const std::string& name) {
-    if (g_layer_lb < 0 || name.rfind("blk.", 0) != 0) return true;
-    const int l = std::atoi(name.c_str() + 4);
-    return l >= g_layer_lb && l < g_layer_le;
+// Only blk.<layer> tensors have a stage owner. Use the same filter for pricing and loading.
+bool in_layer_range(const std::string& name, int64_t lo, int64_t hi) {
+    if (name.rfind("blk.", 0) != 0) return true;
+    const int64_t l = std::strtoll(name.c_str() + 4, nullptr, 10);
+    return l >= lo && l < hi;
 }
 // S23 experiment (STRATA_HC_Q8=1): the hyper-connection projections' Q8_0 bytes for the verify read
 bool hc_q8_env() {
@@ -262,11 +263,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
             return arena_on ? dense_arena_align_up(sz) : alloc_bytes(sz);
         };
         uint64_t total = 0;
-        auto in_stage = [&](const std::string& name) {   // a blk.<l>. tensor of layers [lb, le); the rest belongs to every stage
-            if (name.rfind("blk.", 0) != 0) return true;
-            const long l = std::strtol(name.c_str() + 4, nullptr, 10);
-            return l >= lb && l < le;
-        };
+        auto in_stage = [&](const std::string& name) { return in_layer_range(name, lb, le); };
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors()) {
@@ -283,10 +280,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                     }
                 }
                 if (!eligible(tensor, include_ple_key)) continue;
-                if (tensor.name.rfind("blk.", 0) == 0 && tensor.name.find("ple") == std::string::npos) {   // `load` takes the PLE key on every stage
-                    const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
-                    if (l < lb || l >= le) continue;
-                }
+                if (!in_stage(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) continue;
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
@@ -373,14 +367,18 @@ uint64_t NativeDense::bytes_in(int64_t lo, int64_t hi) const {
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
                        bool include_ple_key, int64_t layer_lo, int64_t layer_hi) {
-    auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
-        if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
-        const long l = std::strtol(name.c_str() + 4, nullptr, 10);
-        return l < layer_lo || l >= layer_hi;
-    };
-    auto layer_of = [&](const std::string& name) -> int64_t {   // the layer of a blk.<l>. tensor, -1 otherwise
+    // Take the range once. Only the legacy set_layer_range path replicates the PLE key.
+    const bool explicit_range = layer_hi >= 0;
+    const int64_t lo = explicit_range ? layer_lo : g_layer_lb, hi = explicit_range ? layer_hi : g_layer_le;
+    auto layer_of = [](const std::string& name) -> int64_t {
         if (name.rfind("blk.", 0) != 0) return -1;
         return std::strtoll(name.c_str() + 4, nullptr, 10);
+    };
+    auto in_range = [&](const std::string& name) {
+        return (!explicit_range && lo < 0) || in_layer_range(name, lo, hi);
+    };
+    auto load_projection = [&](const std::string& name) {
+        return in_range(name) || (!explicit_range && name.find("ple") != std::string::npos);
     };
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
@@ -402,8 +400,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             for (const auto& path : shards) {
                 strata::GgufFile gguf(path);
                 for (const auto& tensor : gguf.tensors()) {
-                    if (eligible(tensor, include_ple_key) && !outside(tensor.name) &&
-                        (in_range(tensor.name) || tensor.name.find("ple") != std::string::npos) &&
+                    if (eligible(tensor, include_ple_key) && load_projection(tensor.name) &&
                         p_seen.insert(tensor.name).second) {
                         auto found = table.table_.find(tensor.name);
                         if (found != table.table_.end()) {
@@ -542,13 +539,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense: overlapping payload " + tensor.name; return false;
                 }
                 // the uploads below read these: ask for them now so the reads overlap
-                if (eligible(tensor, include_ple_key) && !outside(tensor.name) &&
+                if (eligible(tensor, include_ple_key) && (!explicit_range || in_range(tensor.name)) &&
                     strata::kernels::native_mmvq_supported(tensor.type))
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
             for (const auto& tensor : gguf.tensors()) {
-                if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
-                if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
+                if (!eligible(tensor, include_ple_key) || !load_projection(tensor.name)) continue;
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
                 }
@@ -655,7 +651,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     // a trimmed layer split: another stage's layers are never read here, so their rows are not copied (the upload
                     // loop above and the bf16 pack path below already filter this way; PR #3559, havok2-htwo).
                     // STRATA_HC_Q8_ALL_STAGES=1 copies them as before.
-                    if (hc_q8_stage_local() && (outside(tensor.name) || !in_range(tensor.name))) {
+                    if (hc_q8_stage_local() && !in_range(tensor.name)) {
                         hc_q8_skipped_bytes += (uint64_t) tensor.shape[0] / 32 * 34 * (uint64_t) tensor.shape[1];
                         ++hc_q8_skipped;
                         continue;

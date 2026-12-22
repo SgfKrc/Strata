@@ -2781,7 +2781,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         // SSD, so the copies need many reads in flight - 32 threads and a 128-deep ring read a 4K chunk in 29 s
         // instead of 71 s on an RTX 5070 / NVMe PC (4 threads, 16 deep: the defaults, kept for every other source)
         bool files = false;
-        for (int64_t l = 0; src != nullptr && !files && l < g.n_layers; ++l)
+        for (int64_t l = stage_lb_; src != nullptr && !files && l < stage_le_; ++l)
             for (int64_t e = 0; !files && e < g.n_expert; ++e) files = src->transient(l, e);
         // #1353: ... but a source answers transient() for every blob it copies out of the GGUF, including the ones whose
         // pages are already in the page cache (a Q8 pack on a big-RAM box with a warm cache).  Those copies are memcpy
@@ -4563,10 +4563,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t forced = hand_in_ == nullptr ? std::exchange(force_chunk_, 0) : 0;
     const bool forced_single = force_single_, forced_planned = force_planned_;
     Impl& m = *impl_;
-    if (stage_lb_ > 0 && hand_in_ == nullptr) {
-        err = "prefill: this stage starts after layer 0 but has no previous stage's rows (hand_in is null)";
-        return false;
-    }
     const core::OnDevice on_device(m.device);
     // the stall report asks this stream (the one the waits below block on) whether its work is done (#5718 follow-up)
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
@@ -5509,6 +5505,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
             core::progress_at("reading the prompt (batched): layer", l, p0);   // #251: a stall names layer and chunk
             const core::LayerView v(*m.wt, l);
+            if (l == observe_before_layer && on_layer_rows) {
+                if (pf_r16()) { err = "prefill: FP32 layer observation requires STRATA_PF_R16=0"; return false; }
+                const auto status = cudaStreamSynchronize(m.cs);
+                if (status != cudaSuccess) { err = cudaGetErrorString(status); return false; }
+                if (!on_layer_rows(m.R, T, p0, err)) return false;
+            }
             // STRATA_KVA: `kva_layer` means this layer's output has no consumer left for this chunk, so only its
             // state advances; `kva_subst` means the block input itself is replayed from a capture (oracle mode).
 #ifdef STRATA_WITH_LOOP
@@ -7988,7 +7990,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (job_of[j] >= 0) cur.push_back(order[j]);
                                 m.warm_prev[(size_t) l] = cur;
                                 m.warmer->submit(l, std::move(cur));
-                                if (l + 1 < m.g->n_layers) {
+                                if (l + 1 < LE) {
                                     std::vector<int64_t> nxt;
                                     for (int64_t e : m.warm_prev[(size_t) (l + 1)]) {
                                         if (m.host_res && m.cache && m.host_res[(size_t) (l + 1) * m.g->n_expert + e] >= 0)
@@ -9050,6 +9052,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #else
         stats_.tokens += T;
 #endif
+        stats_.chunk_major_rows += T;
         core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
         pt.mark(kPfStart, cs);
 #ifdef STRATA_WITH_LOOP
@@ -11231,6 +11234,26 @@ bool Prefill::reserve_uploads(int64_t T) {
 }
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+    // A caller lends the external input for one invocation only, including early failures.
+    struct ExternalInput {
+        Prefill& p;
+        ~ExternalInput() {
+            if (!p.ext_rows_) return;
+            p.hand_in_ = nullptr;
+            p.single_chunk_ = p.ext_rows_ = false;
+        }
+    } input{*this};
+    // Native chaining calls run_impl directly. Reject a missing external input before
+    // shared-KV preparation or layer-major selection can treat this as a fresh prompt.
+    if (stage_lb_ > 0 && !hand_in_) {
+        err = "prefill: this stage starts after layer 0 but has no previous stage's rows (hand_in is null)";
+        return false;
+    }
+    if (ext_rows_ && (!impl_ || !impl_->ss || !hand_in_ || stage_lb_ == 0 || !tokens ||
+                      n <= 0 || n > impl_->T || pos0 < 0 || pos0 > impl_->ss->max_cells - n)) {
+        err = "prefill: invalid external chunk, position or stage";
+        return false;
+    }
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used
 #endif
@@ -11319,12 +11342,6 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     if (cyc_ != nullptr && cyc_stage_ == 0 && !loop_bypass_) return run_cyclic(tokens, n, pos0, err);
 #endif
     const bool body_ok = run_impl(tokens, n, pos0, err);
-    if (ext_rows_) {   // one-shot: the next chunk must be handed in again, a stale pointer is never reused
-        hand_in_ = nullptr;
-        single_chunk_ = false;
-        ext_rows_ = false;
-    }
-
     std::string drain_err;
     const bool drain_ok = drain_pipeline(drain_err);
 
