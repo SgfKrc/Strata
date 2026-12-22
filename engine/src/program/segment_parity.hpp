@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -103,16 +104,20 @@ inline bool same(const std::vector<T>& a, const std::vector<T>& b, const std::st
     return fail(err, name + row + " byte " + std::to_string(pos));
 }
 
-inline bool compare_prediction(const Result& ref, const Result& got, std::string& err) {
-    if (ref.state.empty() || got.state.size() != ref.state.size()) return fail(err, "state tensor count");
-    for (size_t i = 0; i < ref.state.size(); ++i) {
-        const auto& a = ref.state[i];
-        const auto& b = got.state[i];
+inline bool compare_state(std::span<const Tensor> ref, std::span<const Tensor> got, std::string& err) {
+    if (ref.empty() || got.size() != ref.size()) return fail(err, "state tensor count");
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const auto& a = ref[i];
+        const auto& b = got[i];
         const auto name = "layer " + std::to_string(a.layer) + " " + a.name;
         if (a.layer != b.layer || a.name != b.name) return fail(err, "expected " + name);
         if (!same(a.bytes, b.bytes, name, err)) return false;
     }
-    if (!same(ref.logits, got.logits, "logits", err)) return false;
+    return true;
+}
+
+inline bool compare_prediction(const Result& ref, const Result& got, std::string& err) {
+    if (!compare_state(ref.state, got.state, err) || !same(ref.logits, got.logits, "logits", err)) return false;
     return (ref.greedy >= 0 && ref.greedy == got.greedy) || fail(err, "greedy ID");
 }
 

@@ -1,5 +1,6 @@
 // Segment planning and probe comparisons. No device, model or file I/O.
 #include "strata/program/segment.hpp"
+#include "strata/program/segment_wire.hpp"
 #include "../../src/program/segment_parity.hpp"
 
 #include <cstdio>
@@ -113,7 +114,91 @@ static void check_windows() {
            !b.verify(0, 1, 1, 1, ok, err), "failed commit needs recovery");
 }
 
+static void check_wire() {
+    using namespace strata::program::wire;
+    auto rejects = [](auto try_it, const char* what) {
+        try { try_it(); } catch (const std::runtime_error&) { return; }
+        expect(false, what);
+    };
+    expect(crc32c(Bytes{'1','2','3','4','5','6','7','8','9'}) == 0xe3069283u, "Castagnoli check vector");
+    const Plan plan{45, 3, 32, 4, 5, 256, 8, 16};
+    const Session id{1,2,3};
+    Frame start{{id, 9, 1, 0, 0, Op::Hello}, hello(plan)};
+    Frame chunk{{id, 9, 2, 0, 4, Op::Prefill}, Bytes(16)};
+    Frame tail{{id, 9, 3, 4, 1, Op::Prefill}, Bytes(4)};
+    Frame barrier{{id, 9, 4, 5, 0, Op::Drain}, Bytes(24)};
+    Frame first{{id, 9, 5, 5, 1, Op::Verify}, Bytes(20)};
+    Frame second{{id, 9, 6, 6, 3, Op::Verify}, Bytes(28)};
+    put(second.data, 0, uint64_t{5}); put(second.data, 8, 1u);
+    Frame end{{id, 9, 7, 8, 0, Op::Drain}, Bytes(24)};
+    put(end.data, 0, uint64_t{6}); put(end.data, 8, 2u);
+    const auto header = encode(plan, second);
+    expect(header.size() == 80 && header[4] == 1 && header[6] == 5 && header[16] == 1 && header[32] == 9 &&
+           header[40] == 6 && header[48] == 6 && header[56] == 3 && header[60] == 1 && header[64] == 28,
+           "v1 byte offsets");
+    for (int i : {0, 4, 6, 8, 12, 16, 32, 40, 48, 56, 60, 64, 72, 76}) {
+        auto b = header;
+        b[i] ^= 0x80;
+        rejects([&] { decode(plan, b, id, 9); }, "damaged header");
+        if (i == 12 || i == 72) continue;
+        put(b, 12, 0u); put(b, 12, crc32c(b));
+        if (i != 40) rejects([&] { decode(plan, b, id, 9); }, "invalid rechecksummed field");
+    }
+    auto b = header;
+    put(b, 64, UINT64_MAX); put(b, 12, 0u); put(b, 12, crc32c(b));
+    rejects([&] { decode(plan, b, id, 9); }, "oversized payload before allocation");
+    rejects([&] { decode(plan, header, id, 10); }, "old epoch");
+    rejects([&] { validate(plan, second, 0); }, "payload CRC");
+    auto invalid = [&](Frame f, size_t off, uint32_t value) {
+        put(f.data, off, value);
+        rejects([&] { validate(plan, f, crc32c(f.data)); }, "invalid checksummed payload");
+    };
+    invalid(start, 0, 99); invalid(start, 44, 2); invalid(second, 12, 1); invalid(second, 16, plan.vocab);
+    invalid(chunk, 12, UINT32_MAX);
+    Frame result{response(second.label), Bytes(64)};
+    for (size_t i : {16, 40, 60}) invalid(result, i, 0x7fc00000u);
+    invalid({response(chunk.label), Bytes(32)}, 28, 0xff800000u);
+    result.data.pop_back();
+    rejects([&] { encode(plan, result); }, "short activation");
+    Progress progress;
+    Exchange cache;
+    int calls = 0;
+    auto execute = [&](const Frame& f) {
+        progress.advance(plan, f);
+        ++calls;
+        return Bytes(shape(plan, response(f.label)).bytes, uint8_t(calls));
+    };
+    for (auto& f : {start, chunk, tail, barrier, first, second, end}) {
+        auto h = encode(plan, f);
+        expect(decode(plan, h, id, 9) == f.label, "decode request");
+        validate(plan, f, get<uint32_t>(h, 72));
+        if (f.label.op == Op::Verify) {
+            auto wrong = f;
+            put(wrong.data, 8, 2u);
+            rejects([&] { progress.advance(plan, wrong); }, "bad keep");
+        }
+        if (f == barrier) rejects([&] { progress.advance(plan, first); }, "missing prompt drain");
+        if (f == first) rejects([&] { progress.advance(plan, tail); }, "overlapping prefill");
+        auto reply = cache.handle(f, execute);
+        expect(cache.handle(f, execute) == reply && calls == (int) f.label.seq, "retry without execution");
+        auto gap = cache;
+        auto future = f;
+        future.label.seq += 2;
+        rejects([&] { gap.handle(future, execute); }, "sequence gap");
+    }
+    expect(progress.finished && progress.pos == 8 && cache.replays == 7, "drained prefix");
+    rejects([&] { progress.advance(plan, first); }, "past final drain");
+    auto conflict = end;
+    conflict.data.back() ^= 1;
+    rejects([&] { cache.handle(conflict, execute); }, "conflicting retry");
+    rejects([&] { cache.handle(end, execute); }, "connection quarantined");
+    Exchange broken;
+    rejects([&] { broken.handle(start, [](const Frame&) -> Bytes { throw std::runtime_error("GPU"); }); }, "GPU failure");
+    rejects([&] { broken.handle(start, execute); }, "no retry on failed GPU");
+}
+
 int main() {
+    check_wire();
     check_windows();
     check_pages();
     check_parity();

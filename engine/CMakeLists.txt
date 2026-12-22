@@ -1023,6 +1023,14 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # ---- strata_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 strata_gpu_engine()
+# The plan and wire tests are CPU-only. Keep them available alongside the GPU
+# probes even in a small build with the rest of the test suite disabled.
+if(STRATA_BUILD_TESTS OR TARGET segment_prefill_probe)
+  enable_testing()
+  add_executable(segment_plan_test tests/program/segment_plan_test.cpp)
+  target_include_directories(segment_plan_test PRIVATE include)
+  add_test(NAME segment_plan_test COMMAND segment_plan_test)
+endif()
 if(TARGET strata_kernels)
   strata_configure_moe_provider()
 endif()

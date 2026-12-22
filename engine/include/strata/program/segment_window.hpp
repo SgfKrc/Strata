@@ -10,6 +10,8 @@ namespace strata::program {
 
 class SegmentWindow {
 public:
+    SegmentWindow();
+    ~SegmentWindow();
     // The segment and pool outlive this object. Call on the segment's device.
     // native_input is only for the in-process Verifier::set_next reference.
     bool init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int64_t pos, std::string& err,
@@ -33,6 +35,9 @@ private:
     std::vector<int32_t> residency_;
     std::unique_ptr<core::DeviceArena> table_;
     core::ExpertDispatch dispatch_;
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+    std::unique_ptr<cuda_provider::DeviceProviders> providers_;
+#endif
     core::Verifier ver_;
 };
 

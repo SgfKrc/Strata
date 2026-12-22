@@ -1,6 +1,10 @@
 // No resident experts. Use the serving pool's window-invariant native arithmetic.
 #include "strata/program/segment_window.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+#include "../backends/cuda/runtime.hpp"
+#include "strata/core/nv_defaults.hpp"
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -14,6 +18,9 @@ void serve(void* user, const float* x, const int32_t* ids, int64_t n, int64_t k,
 }
 }  // namespace
 
+SegmentWindow::SegmentWindow() = default;
+SegmentWindow::~SegmentWindow() = default;
+
 bool SegmentWindow::init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int64_t pos, std::string& err,
                          const HandoffBuffer* native_input) {
     if (table_ || !seg.is_open() || !seg.experts() || pos < 0 || pos >= seg.session().max_cells ||
@@ -25,6 +32,26 @@ bool SegmentWindow::init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int6
     const auto& g = seg.geometry();
     int device;
     if (cudaGetDevice(&device) != cudaSuccess) { err = "window: no current device"; return false; }
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+    // Standalone probes have no generate.cpp startup owner. Keep the provider
+    // alive through graph destruction and never change process-wide defaults.
+    int count = 0;
+    cudaDeviceProp card{};
+    if (cudaGetDeviceCount(&count) != cudaSuccess || cudaGetDeviceProperties(&card, device) != cudaSuccess) {
+        err = "window: cannot query CUDA devices";
+        return false;
+    }
+    const auto start = cuda_provider::read_startup();
+    const auto defaults = count == 1 ? core::nv_default_env(card.major, card.minor, qwen_defaults_026(),
+        card.totalGlobalMem, CUDART_VERSION, core::sm75_tensor_core_card(card.name), card.multiProcessorCount)
+        : cuda_provider::DefaultsTable{};
+    providers_ = std::make_unique<cuda_provider::DeviceProviders>();
+    if (!providers_->initialize(count, count == 1, start, cuda_provider::read_expert_defaults(start, defaults), CUDART_VERSION)) {
+        err = "window: CUDA provider initialization failed";
+        return false;
+    }
+    ver_.bind_providers(*providers_);
+#endif
     residency_.assign(g.n_layers * g.n_expert, -1);
     table_ = std::make_unique<core::DeviceArena>(residency_.size() * sizeof(int32_t), device);
     if (cudaMemset(table_->base(), 0xff, table_->capacity()) != cudaSuccess) {

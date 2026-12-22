@@ -31,7 +31,7 @@ struct Stage {
 using Reference = std::vector<Result>;
 
 bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt,
-         Path path, Reference& ref, int& trials, std::string& err) {
+         Path path, Reference& ref, int& trials, std::string& err, int64_t chunk = 512, Result* rows = nullptr) {
     const bool split = path != Path::Whole, external = path == Path::External;
     const auto n = (int64_t) prompt.size();
     kernels::cpu::ExpertPool pool(4, false);
@@ -49,8 +49,14 @@ bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& pr
         first.set_stage(0, head.seg.layer_end(), split ? &second : nullptr);
         if (split) second.set_stage(cut, -1, nullptr);
         auto init = [&](prefill::Prefill& p, LayerSegment& s) {
-            return p.init(s.weights(), s.geometry(), s.session(), s.experts(), nullptr, nullptr, 512, s.stream(), err);
+            return p.init(s.weights(), s.geometry(), s.session(), s.experts(), nullptr, nullptr, chunk, s.stream(), err);
         };
+        if (rows) {
+            first.observe_before_layer = cut;
+            first.on_layer_rows = record(rows->boundary);
+            first.on_chunk = record(rows->output);
+            first.force_chunk(chunk, n - 1 <= chunk, false);
+        }
         if (!init(first, head.seg) || (split && !init(second, tail.seg)) ||
             !first.run(prompt.data(), n - 1, 0, err)) return false;
     }
@@ -116,17 +122,25 @@ bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& pr
 }
 }  // namespace
 
-void check_windows(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt) {
+Reference serial_reference(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt,
+                           int64_t chunk, Result* prefill) {
     if (prompt.size() + width + 1 > (size_t) base.max_context) throw std::invalid_argument("window exceeds context");
     for (auto id : prompt) if (id < 0 || id >= core::kCompiledGeometry.n_vocab) throw std::invalid_argument("bad token");
     Reference ref;
+    int trials = 0;
+    std::string err;
+    if (!run(base, cut, prompt, Path::Whole, ref, trials, err, chunk, prefill)) throw std::runtime_error("serial: " + err);
+    return ref;
+}
+
+void check_windows(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt) {
+    auto ref = serial_reference(base, cut, prompt, 512);
     auto execute = [&](Path path, const char* name) {
         int trials = 0;
         std::string err;
         if (!run(base, cut, prompt, path, ref, trials, err)) throw std::runtime_error(std::string(name) + ": " + err);
         return trials;
     };
-    execute(Path::Whole, "serial");
     const int native = execute(Path::Native, "native");
     const int external = execute(Path::External, "external");
     std::printf("{\"event\":\"windows\",\"ok\":true,\"cut\":%lld,\"n\":%zu,\"native\":%d,\"external\":%d,\"width\":%d,"

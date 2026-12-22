@@ -35,11 +35,14 @@ struct Options {
     std::string dump;
     bool check = false;
     bool windows = false;
+    std::string session;
+    int port = -1;
 };
 
 void usage() {
     std::fprintf(stderr, "usage: segment_prefill_probe --pack DIR --native-dense-gguf FILE --ple-gguf FILE "
-                         "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N] [--check | --windows]\n");
+                         "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N] "
+                         "[--check | --windows | --loopback PORT --session HEX32] (PORT 0 listens as head)\n");
 }
 
 template<class T> T number(std::string_view s) {
@@ -66,6 +69,8 @@ Options parse(int argc, char** argv) {
         else if (key == "--device") o.base.device = number<int>(value);
         else if (key == "--chunk") o.chunk = number<int64_t>(value);
         else if (key == "--cut") o.cut = number<int64_t>(value);
+        else if (key == "--loopback") o.port = number<uint16_t>(value);
+        else if (key == "--session") o.session = value;
         else if (key == "--n") n = number<int64_t>(value);
         else if (key == "--dump") o.dump = value;
         else if (key == "--tokens") {
@@ -78,6 +83,9 @@ Options parse(int argc, char** argv) {
             }
         } else throw std::invalid_argument("unknown argument " + std::string(key));
     }
+    if ((o.port < 0 && !o.session.empty()) || (o.port >= 0 && (o.session.size() != 32 || !o.cut ||
+        o.check || o.windows || !o.dump.empty() || o.chunk > 512)))
+        throw std::invalid_argument("loopback needs a split, 32 hex session digits and chunk <= 512");
     if (o.windows && (o.check || !o.cut || !o.dump.empty() || o.chunk != 512))
         throw std::invalid_argument("--windows needs a split and the default chunk, without --dump or --check");
     if (o.base.pack.empty() || o.base.native_dense_gguf.empty() || o.base.ple_gguf.empty() || (o.check && !o.cut))
@@ -105,6 +113,14 @@ uint64_t checksum(const std::vector<float>& v) {
 
 }  // namespace
 namespace strata::program::parity {
+RowObserver record(Rows& rows) {
+    return [&rows](const float* r, int64_t count, int64_t pos, std::string& e) {
+        return rows.append(pos, count, [r](float* dst, size_t bytes) {
+            return cudaMemcpy(dst, r, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+        }, e);
+    };
+}
+
 // The checkpoint packs by local ordinal. Re-key by actual source layer, excluding
 // the spare QSA of a GDN-only range and the unused PLE allocation on the tail.
 bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, std::string& err) {
@@ -230,13 +246,6 @@ bool run(const Options& o, Path path, Result& out, std::string& err) {
             return p.init(s.weights(), s.geometry(), s.session(), s.experts(), nullptr, nullptr, o.chunk, s.stream(), err);
         };
         if (!init(first, head) || (split && !init(second, tail))) return false;
-        auto record = [](parity::Rows& rows) {
-            return [&rows](const float* r, int64_t count, int64_t pos, std::string& e) {
-                return rows.append(pos, count, [r](float* dst, size_t bytes) {
-                    return cudaMemcpy(dst, r, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
-                }, e);
-            };
-        };
         last.on_chunk = record(out.output);
         if (o.check) {
             last.observe_before_layer = o.cut;
@@ -297,6 +306,10 @@ void fixed_settings() {
 int main(int argc, char** argv) try {
     const auto o = parse(argc, argv);
     fixed_settings();
+    if (o.port >= 0) {
+        parity::loopback(o.base, o.cut, o.ids, o.chunk, o.session, (uint16_t) o.port);
+        return 0;
+    }
     if (o.windows) {
         parity::check_windows(o.base, o.cut, o.ids);
         return 0;
