@@ -59,6 +59,18 @@ public:
         return true;
     }
 
+    template<class Restore>
+    bool cancel(Restore restore, std::string& err) {
+        if (!pending()) {
+            err = "window: no pending window to cancel";
+            return false;
+        }
+        rows_ = -1;
+        if (!restore()) return false;
+        rows_ = 0;
+        return true;
+    }
+
 private:
     int64_t pos_, rows_ = 0;
 };

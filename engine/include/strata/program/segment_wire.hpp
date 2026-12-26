@@ -18,13 +18,15 @@ namespace strata::program::wire {
 using Bytes = std::vector<uint8_t>;
 using Header = std::array<uint8_t, 80>;
 using Session = std::array<uint8_t, 16>;
-enum class Op : uint16_t { Hello = 1, Ready, Prefill, Hidden, Verify, Result, Drain, Ack };
+enum class Op : uint16_t { Hello = 1, Ready, Prefill, Hidden, Verify, Result, Drain, Ack, Status, State, Cancel, Close, Resume };
 enum class Format : uint32_t { Control, Ids, Residual, Native };
 struct Plan {
     uint64_t model;
     uint32_t cut, context, chunk, prefill, vocab, residual, native;  // row sizes in bytes
+    bool recovery = false;
     static constexpr uint32_t cap = 16u << 20;
     static constexpr uint32_t width = kernels::kVerifyNarrowT;
+    size_t decision_bytes() const { return recovery ? 24 : 16; }
 };
 struct Label {
     Session session;
@@ -77,7 +79,7 @@ inline Bytes hello(const Plan& p) {
     put(b, 0, p.model);
     put(b, 8, p.cut); put(b, 12, p.context); put(b, 16, p.chunk); put(b, 20, p.prefill);
     put(b, 24, p.vocab); put(b, 28, p.residual); put(b, 32, p.native);
-    put(b, 36, p.width); put(b, 40, p.cap); put(b, 44, 1u);
+    put(b, 36, p.width); put(b, 40, p.cap); put(b, 44, p.recovery ? 2u : 1u);
     return b;
 }
 struct Shape { Format format; uint64_t bytes; };
@@ -92,11 +94,15 @@ inline Shape shape(const Plan& p, const Label& h) {
         require(n && n <= p.chunk && n * p.residual <= p.cap, "invalid prefill length");
         return h.op == Op::Prefill ? Shape{Format::Ids, n * 4} : Shape{Format::Residual, n * p.residual};
     case Op::Verify: case Op::Result:
-        require(n && n <= p.width && 16 + n * p.native <= p.cap, "invalid window length");
-        return h.op == Op::Verify ? Shape{Format::Ids, 16 + n * 4} : Shape{Format::Native, 16 + n * p.native};
+        require(n && n <= p.width && p.decision_bytes() + n * p.native <= p.cap, "invalid window length");
+        return h.op == Op::Verify ? Shape{Format::Ids, p.decision_bytes() + n * 4}
+                                  : Shape{Format::Native, p.decision_bytes() + n * p.native};
     case Op::Drain: case Op::Ack:
         require(!n, "drain carries no rows");
-        return {Format::Control, h.op == Op::Drain ? 24u : 16u};
+        return {Format::Control, h.op == Op::Drain ? 24u : p.decision_bytes()};
+    case Op::Status: case Op::State: case Op::Cancel: case Op::Close: case Op::Resume:
+        require(p.recovery && !n, "invalid session control");
+        return {Format::Control, h.op == Op::Status || h.op == Op::State ? 48u : h.op == Op::Cancel ? 24u : 8u};
     }
     throw std::runtime_error("unsupported operation");
 }
@@ -105,7 +111,8 @@ inline Label response(Label h) {
     case Op::Hello: h.op = Op::Ready; break;
     case Op::Prefill: h.op = Op::Hidden; break;
     case Op::Verify: h.op = Op::Result; break;
-    case Op::Drain: h.op = Op::Ack; break;
+    case Op::Drain: case Op::Cancel: case Op::Resume: h.op = Op::Ack; break;
+    case Op::Status: h.op = Op::State; break;
     default: throw std::runtime_error("expected request");
     }
     return h;
@@ -139,10 +146,11 @@ inline void validate(const Plan& p, const Frame& f, uint32_t crc) {
     const auto s = shape(p, f.label);
     require(f.data.size() == s.bytes && crc32c(f.data) == crc, "payload length or CRC");
     const auto op = f.label.op;
-    if (op == Op::Hello || op == Op::Ready) require(f.data == hello(p), "model or plan mismatch");
-    if (op == Op::Verify || op == Op::Drain) require(!get<uint32_t>(f.data, 12), "reserved decision field");
+    if (op == Op::Hello || op == Op::Ready || op == Op::Status) require(f.data == hello(p), "model or plan mismatch");
+    if (op == Op::Verify || op == Op::Drain || op == Op::Cancel)
+        require(!get<uint32_t>(f.data, 12), "reserved decision field");
     if (s.format == Format::Control) return;
-    const size_t start = op == Op::Verify || op == Op::Result ? 16 : 0;
+    const size_t start = op == Op::Verify || op == Op::Result ? p.decision_bytes() : 0;
     for (size_t i = start; i < f.data.size(); i += 4) {
         const uint32_t word = get<uint32_t>(f.data, i);
         if (s.format == Format::Ids) require(word < p.vocab, "invalid token");
@@ -152,14 +160,19 @@ inline void validate(const Plan& p, const Frame& f, uint32_t crc) {
 
 // Validate the entire transition before applying even the preceding decision.
 // Only the in-flight window is speculative. A prompt drain enables the first
-// verify, while a drain with a pending window ends this connection's work.
+// verify. A final drain or cancellation requires a separate resume to continue.
 struct Progress {
-    uint64_t pos = 0, pending = 0;
-    uint32_t rows = 0;
+    uint64_t pos = 0, pending = 0, committed = 0;
+    uint32_t rows = 0, chunks = 0;
     bool prompt_done = false, finished = false;
 
     uint32_t advance(const Plan& p, const Frame& f) {
         const auto& h = f.label;
+        if (h.op == Op::Resume) {
+            require(p.recovery && finished && h.pos == pos, "unexpected resume");
+            finished = false;
+            return 0;
+        }
         require(!finished, "session already drained");
         if (h.op == Op::Hello) {
             prompt_done = !p.prefill;
@@ -169,6 +182,16 @@ struct Progress {
             require(!prompt_done && pos == h.pos && pos < p.prefill &&
                     h.rows == std::min<uint64_t>(p.chunk, p.prefill - pos), "unexpected prompt chunk");
             pos += h.rows;
+            committed = h.seq;
+            ++chunks;
+            return 0;
+        }
+        if (h.op == Op::Cancel) {
+            require(p.recovery && pending && pending == get<uint64_t>(f.data, 0) &&
+                    !get<uint32_t>(f.data, 8) && h.pos == pos, "invalid cancellation");
+            pending = 0;
+            rows = 0;
+            finished = true;
             return 0;
         }
         require(h.op == Op::Verify || h.op == Op::Drain, "unexpected request");
@@ -186,8 +209,60 @@ struct Progress {
         }
         rows = h.rows;
         pos = h.pos;
+        if (keep) committed = get<uint64_t>(f.data, 0);
         return keep;
     }
+
+    Bytes status(const Plan& plan, const Frame& last, uint64_t prefix) const {
+        Bytes data(48);
+        put(data, 0, last.label.seq); put(data, 8, committed); put(data, 16, pos);
+        put(data, 24, prefix); put(data, 32, pending); put(data, 40, chunks);
+        if (last.label.seq) put(data, 44, crc32c(last.data, crc32c(encode(plan, last))));
+        return data;
+    }
+};
+
+inline bool reconcile(const Bytes& remote, const Bytes& before, const Bytes& after) {
+    require(remote == before || remote == after, "incompatible peer progress or prefix");
+    return remote == after;
+}
+
+class DecisionLog {
+public:
+    struct Entry { uint64_t seq; size_t end; };
+
+    uint32_t record(uint64_t seq, std::span<const int32_t> accepted, int32_t eos, size_t remaining) {
+        require(!failed_ && seq && (entries_.empty() || seq > entries_.back().seq) && confirmed_ == output_.size(),
+                "out of order decision");
+        accepted = accepted.first(std::min(remaining, accepted.size()));
+        require(!accepted.empty(), "empty decision");
+        const auto stop = std::find(accepted.begin(), accepted.end(), eos);
+        const auto end = stop == accepted.end() ? stop : stop + 1;
+        output_.insert(output_.end(), accepted.begin(), end);
+        entries_.push_back({seq, output_.size()});
+        return uint32_t(end - accepted.begin());
+    }
+    void confirm(uint64_t seq) {
+        require(!entries_.empty() && seq == entries_.back().seq, "decision ACK mismatch");
+        confirmed_ = entries_.back().end;
+    }
+    template<class Deliver> void publish(Deliver deliver) {
+        require(!failed_, "client stream closed");
+        while (cursor_ < confirmed_) {
+            failed_ = true;
+            require(deliver(cursor_ + 1, output_[cursor_]), "client did not acknowledge output");
+            failed_ = false;
+            ++cursor_;
+        }
+    }
+    const auto& entries() const { return entries_; }
+    const auto& output() const { return output_; }
+    size_t cursor() const { return cursor_; }
+private:
+    std::vector<Entry> entries_;
+    std::vector<int32_t> output_;
+    size_t confirmed_ = 0, cursor_ = 0;
+    bool failed_ = false;
 };
 
 // Stop-and-wait. Compare the whole request, even on a CRC collision. The

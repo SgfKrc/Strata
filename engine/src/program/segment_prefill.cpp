@@ -35,14 +35,15 @@ struct Options {
     std::string dump;
     bool check = false;
     bool windows = false;
-    std::string session;
+    std::string session, scenario;
     int port = -1;
 };
 
 void usage() {
     std::fprintf(stderr, "usage: segment_prefill_probe --pack DIR --native-dense-gguf FILE --ple-gguf FILE "
                          "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N] "
-                         "[--check | --windows | --loopback PORT --session HEX32] (PORT 0 listens as head)\n");
+                         "[--check | --windows | --loopback PORT --session HEX32 [--recover SCENARIO]] "
+                         "(PORT 0 listens as head)\n");
 }
 
 template<class T> T number(std::string_view s) {
@@ -71,6 +72,7 @@ Options parse(int argc, char** argv) {
         else if (key == "--cut") o.cut = number<int64_t>(value);
         else if (key == "--loopback") o.port = number<uint16_t>(value);
         else if (key == "--session") o.session = value;
+        else if (key == "--recover") o.scenario = value;
         else if (key == "--n") n = number<int64_t>(value);
         else if (key == "--dump") o.dump = value;
         else if (key == "--tokens") {
@@ -83,7 +85,7 @@ Options parse(int argc, char** argv) {
             }
         } else throw std::invalid_argument("unknown argument " + std::string(key));
     }
-    if ((o.port < 0 && !o.session.empty()) || (o.port >= 0 && (o.session.size() != 32 || !o.cut ||
+    if ((o.port < 0 && (!o.session.empty() || !o.scenario.empty())) || (o.port >= 0 && (o.session.size() != 32 || !o.cut ||
         o.check || o.windows || !o.dump.empty() || o.chunk > 512)))
         throw std::invalid_argument("loopback needs a split, 32 hex session digits and chunk <= 512");
     if (o.windows && (o.check || !o.cut || !o.dump.empty() || o.chunk != 512))
@@ -123,7 +125,8 @@ RowObserver record(Rows& rows) {
 
 // The checkpoint packs by local ordinal. Re-key by actual source layer, excluding
 // the spare QSA of a GDN-only range and the unused PLE allocation on the tail.
-bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, std::string& err) {
+bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, std::string& err,
+             core::ConversationCheckpoint* checkpoint) {
     const auto& g = seg.geometry();
     const auto& ss = seg.session();
     const int64_t n = (int64_t) ids.size();
@@ -142,7 +145,7 @@ bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, st
         };
         if (l == 1) {
             if (!ss.ple.ready() || cp.ple.empty() || ss.ple_prev[0] != (n < 2 ? -1 : ids[n - 2]) ||
-                ss.ple_prev[1] != ids.back()) return fail(err, "inconsistent PLE history or previous IDs");
+                ss.ple_prev[1] != (n ? ids.back() : -1)) return fail(err, "inconsistent PLE history or previous IDs");
             add("ple", cp.ple.data(), cp.ple.size());
             add("ple_prev", reinterpret_cast<const uint8_t*>(ss.ple_prev), sizeof(ss.ple_prev));
         }
@@ -158,19 +161,23 @@ bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, st
         if (st.kv_mode || st.shared_kv || core::qsa_kv_format(st) != strata::kernels::kKvF16)
             return fail(err, "segment comparison requires non-streamed FP16 KV");
         core::ConversationKv kv;
-        if (!core::conversation_kv_save(kv, st, g, n, true, err)) return false;
-        for (const auto* pool : {&kv.k, &kv.v}) {
-            out.state.push_back({l, pool == &kv.k ? "K" : "V", {}});
-            if (!parity::live_kv(*pool, kv, n, out.state.back().bytes, err)) return false;
+        if (n) {
+            if (!core::conversation_kv_save(kv, st, g, n, true, err)) return false;
+            for (const auto* pool : {&kv.k, &kv.v}) {
+                out.state.push_back({l, pool == &kv.k ? "K" : "V", {}});
+                if (!parity::live_kv(*pool, kv, n, out.state.back().bytes, err)) return false;
+            }
+            out.state.push_back({l, "pooled", std::vector<uint8_t>(kv.pooled.size())});
+            if (!kv.pooled.read(out.state.back().bytes.data(), 0, kv.pooled.size())) return fail(err, "missing pooled rows");
         }
-        out.state.push_back({l, "pooled", std::vector<uint8_t>(kv.pooled.size())});
-        if (!kv.pooled.read(out.state.back().bytes.data(), 0, kv.pooled.size())) return fail(err, "missing pooled rows");
         add("tail", cp.tails.data() + qi * z.tail, z.tail);
         add("dead", cp.dead.data() + qi * z.dead, z.dead);
         add("block_pos", cp.block_pos.data() + qi * z.block_pos, z.block_pos);
         ++qi;
     }
-    return gi == (size_t) ss.gdn_alloc || fail(err, "unexpected GDN layer count");
+    if (gi != (size_t) ss.gdn_alloc) return fail(err, "unexpected GDN layer count");
+    if (checkpoint) *checkpoint = std::move(cp);
+    return true;
 }
 
 }  // namespace strata::program::parity
@@ -307,7 +314,7 @@ int main(int argc, char** argv) try {
     const auto o = parse(argc, argv);
     fixed_settings();
     if (o.port >= 0) {
-        parity::loopback(o.base, o.cut, o.ids, o.chunk, o.session, (uint16_t) o.port);
+        parity::loopback(o.base, o.cut, o.ids, o.chunk, o.session, (uint16_t) o.port, o.scenario);
         return 0;
     }
     if (o.windows) {

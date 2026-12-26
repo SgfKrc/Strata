@@ -112,6 +112,12 @@ static void check_windows() {
     expect(!a.verify(0, 1, 1, 1, bad, err) && !a.verify(0, 1, 1, 1, ok, err), "failed verification poisons cursor");
     expect(b.verify(0, 1, 1, 1, ok, err) && !b.commit(0, 1, bad, err) && !b.commit(0, 1, ok, err) &&
            !b.verify(0, 1, 1, 1, ok, err), "failed commit needs recovery");
+    WindowCursor cancel(3);
+    expect(!cancel.cancel(ok, err) && cancel.verify(3, 2, 2, 5, ok, err) && cancel.cancel(ok, err) &&
+           !cancel.commit(3, 1, ok, err) && cancel.position() == 3 && cancel.verify(3, 1, 1, 5, ok, err),
+           "cancel drops the pending graph without advancing");
+    expect(!cancel.cancel(bad, err) && !cancel.cancel(ok, err) && !cancel.verify(3, 1, 1, 5, ok, err),
+           "failed checkpoint restore quarantines cursor");
 }
 
 static void check_wire() {
@@ -195,6 +201,63 @@ static void check_wire() {
     Exchange broken;
     rejects([&] { broken.handle(start, [](const Frame&) -> Bytes { throw std::runtime_error("GPU"); }); }, "GPU failure");
     rejects([&] { broken.handle(start, execute); }, "no retry on failed GPU");
+
+    auto recovery = plan;
+    recovery.recovery = true;
+    Frame status{{id, 9, 6, 6, 0, Op::Status}, hello(recovery)};
+    rejects([&] { encode(plan, status); }, "status needs recovery capability");
+    rejects([&] { validate(recovery, start, crc32c(start.data)); }, "refuse legacy handshake");
+    rejects([&] { encode(recovery, second); }, "missing prefix on verify");
+    first.data.resize(28);
+    second.data.resize(36);
+    Progress live;
+    for (const auto& frame : {chunk, tail, barrier, first}) live.advance(recovery, frame);
+    const auto before = live.status(recovery, first, 100);
+    live.advance(recovery, second);
+    const auto after = live.status(recovery, second, 101);
+    expect(!reconcile(before, before, after) && reconcile(after, before, after), "retry vs cached response");
+    for (size_t field : {0, 8, 16, 24, 32, 40, 44}) {
+        auto corrupt = after;
+        corrupt[field] ^= 1;
+        rejects([&] { reconcile(corrupt, before, after); }, "divergent peer status");
+    }
+    auto alternate = second;
+    alternate.data.back() ^= 1;
+    rejects([&] { reconcile(live.status(recovery, alternate, 101), before, after); }, "different pending tokens");
+    Frame cancel{{id, 9, 7, 6, 0, Op::Cancel}, end.data};
+    rejects([&] { live.advance(recovery, cancel); }, "cancel cannot commit rows");
+    put(cancel.data, 8, 0u);
+    live.advance(recovery, cancel);
+    expect(live.finished && live.committed == 5 && !live.pending && live.pos == 6, "cancel preserves prefix");
+    rejects([&] { live.advance(recovery, second); }, "no implicit continuation");
+    Frame resume{{id, 9, 8, 6, 0, Op::Resume}, Bytes(8)};
+    live.advance(recovery, resume);
+    rejects([&] { live.advance(recovery, resume); }, "no double resume");
+    rejects([&] { live.advance(recovery, second); }, "stale decision after resume");
+
+    DecisionLog log;
+    const std::vector<int32_t> ids{42, 42, 1, 0};
+    std::vector<int32_t> received;
+    auto deliver = [&](size_t index, int32_t token) {
+        received.push_back(token);
+        return index == received.size();
+    };
+    expect(log.record(5, ids, 1, 4) == 3, "include EOS but not suffix");
+    log.publish(deliver);
+    expect(received.empty(), "no output before ACK");
+    rejects([&] { log.confirm(4); }, "stale ACK");
+    rejects([&] { log.record(6, ids, 1, 1); }, "only one outstanding decision");
+    log.confirm(5);
+    log.publish(deliver);
+    log.confirm(5);
+    log.publish(deliver);
+    expect(received == std::vector<int32_t>({42, 42, 1}) && log.cursor() == 3, "deduplicate by index, not token");
+    rejects([&] { log.record(5, ids, 1, 4); }, "no duplicate decision");
+    rejects([&] { log.record(6, ids, 1, 0); }, "no zero length commit");
+    expect(log.record(6, ids, 1, 1) == 1, "quota before EOS");
+    log.confirm(6);
+    rejects([&] { log.publish([](size_t, int32_t) { return false; }); }, "missing client ACK");
+    rejects([&] { log.publish(deliver); }, "never resend an ambiguous delivery");
 }
 
 int main() {

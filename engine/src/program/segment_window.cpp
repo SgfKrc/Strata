@@ -1,5 +1,6 @@
 // No resident experts. Use the serving pool's window-invariant native arithmetic.
 #include "strata/program/segment_window.hpp"
+#include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
 #include "../backends/cuda/runtime.hpp"
@@ -100,6 +101,16 @@ bool SegmentWindow::resume(int64_t pos, std::string& err) {
     }
     cursor_ = WindowCursor(pos);
     return true;
+}
+
+bool SegmentWindow::cancel(const core::ConversationCheckpoint& prefix, std::string& err) {
+    if (!seg_ || next_ || native_input_ || !cursor_.pending() || position() != (int64_t) prefix.ids.size()) {
+        err = "window: cancellation needs a pending standalone window and its base checkpoint";
+        return false;
+    }
+    return cursor_.cancel([&] {
+        return core::conversation_checkpoint_restore(prefix, seg_->session(), seg_->geometry(), err);
+    }, err);
 }
 
 bool SegmentWindow::verify(int64_t pos, std::span<const int32_t> tokens, std::span<const float> input,

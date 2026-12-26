@@ -6,6 +6,8 @@
 #include "strata/core/device.hpp"
 #include "strata/core/verify.hpp"
 
+namespace strata::core { struct ConversationCheckpoint; }
+
 namespace strata::program {
 
 class SegmentWindow {
@@ -19,6 +21,7 @@ public:
     bool chain(SegmentWindow& tail, std::string& err);
     // After restoring the session, including its indexer, outside a pending window.
     bool resume(int64_t pos, std::string& err);
+    bool cancel(const core::ConversationCheckpoint& prefix, std::string& err);
     int64_t position() const { return cursor_.position(); }
     bool verify(int64_t pos, std::span<const int32_t> tokens, std::span<const float> input,
                 std::span<int32_t> predictions, std::string& err);

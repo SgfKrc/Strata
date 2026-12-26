@@ -17,7 +17,9 @@
 #endif
 
 #include "strata/program/segment_wire.hpp"
+#include <cerrno>
 #include <cstdio>
+#include <optional>
 #include <utility>
 
 namespace strata::program::wire {
@@ -55,7 +57,12 @@ public:
     }
 };
 
-inline Socket connect_peer(uint16_t port) {
+struct Disconnect : std::runtime_error {
+    bool timeout;
+    explicit Disconnect(const char* reason, bool expired = false) : std::runtime_error(reason), timeout(expired) {}
+};
+
+inline Socket connect_peer(uint16_t port, std::optional<Socket>& server) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -65,31 +72,43 @@ inline Socket connect_peer(uint16_t port) {
         require(!::connect(peer.fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr), "connect failed");
         return peer;
     }
-    Socket listener;
-    AddrSize size = sizeof addr;
-    require(!::bind(listener.fd, reinterpret_cast<sockaddr*>(&addr), size) && !::listen(listener.fd, 1) &&
-            !getsockname(listener.fd, reinterpret_cast<sockaddr*>(&addr), &size), "listen failed");
-    std::printf("PORT %u\n", unsigned(ntohs(addr.sin_port)));
-    std::fflush(stdout);
+    const bool initial = !server;
+    if (initial) {
+        auto& listener = server.emplace();
+        AddrSize size = sizeof addr;
+        require(!::bind(listener.fd, reinterpret_cast<sockaddr*>(&addr), size) && !::listen(listener.fd, 1) &&
+                !getsockname(listener.fd, reinterpret_cast<sockaddr*>(&addr), &size), "listen failed");
+        std::printf("PORT %u\n", unsigned(ntohs(addr.sin_port)));
+        std::fflush(stdout);
+    }
+    auto& listener = *server;
     fd_set readers;
     FD_ZERO(&readers);
     FD_SET(listener.fd, &readers);
-    timeval wait{180, 0};
+    timeval wait{initial ? 180L : 10L, 0};
     require(select(int(listener.fd + 1), &readers, nullptr, nullptr, &wait) == 1, "loopback accept timed out");
     return Socket(::accept(listener.fd, nullptr, nullptr));
 }
 
 class Channel {
     Network network_;
-    Socket socket_;
+    std::optional<Socket> server_, socket_;
+    uint16_t port_;
     const Plan& plan_;
     Session session_;
 
     bool read(std::span<uint8_t> dst, bool allow_eof = false) {
         while (!dst.empty()) {
-            const auto n = ::recv(socket_.fd, reinterpret_cast<char*>(dst.data()), int(dst.size()), 0);
+            const auto n = ::recv(socket_->fd, reinterpret_cast<char*>(dst.data()), int(dst.size()), 0);
             if (!n && allow_eof) return false;
-            require(n > 0, "timeout, EOF or truncated frame");
+            if (n <= 0) {
+#if defined(_WIN32)
+                const bool expired = n < 0 && WSAGetLastError() == WSAETIMEDOUT;
+#else
+                const bool expired = n < 0 && (errno == EWOULDBLOCK || errno == EAGAIN);
+#endif
+                throw Disconnect("timeout, EOF or truncated frame", expired);
+            }
             allow_eof = false;
             received += n;
             dst = dst.subspan(n);
@@ -103,30 +122,44 @@ class Channel {
 #else
             constexpr int flags = 0;
 #endif
-            const auto n = ::send(socket_.fd, reinterpret_cast<const char*>(src.data()), int(src.size()), flags);
-            require(n > 0, "loopback write failed");
+            const auto n = ::send(socket_->fd, reinterpret_cast<const char*>(src.data()), int(src.size()), flags);
+            if (n <= 0) throw Disconnect("loopback write failed");
             sent += n;
             src = src.subspan(n);
         }
     }
 public:
     uint64_t sent = 0, received = 0;
-    Channel(uint16_t port, const Plan& p, Session session) : socket_(connect_peer(port)), plan_(p), session_(session) {
+    unsigned reconnects = 0;
+    Channel(uint16_t port, const Plan& p, Session session) : port_(port), plan_(p), session_(session) {
+        connect();
+    }
+    void connect() {
+        if (socket_) {
+            require(plan_.recovery && reconnects < 8, "session disconnected or retry limit reached");
+            ++reconnects;
+            socket_.reset();
+        }
+        socket_.emplace(connect_peer(port_, server_));
+        if (!plan_.recovery) server_.reset();
+        timeout();
+        socket_->option(IPPROTO_TCP, TCP_NODELAY, 1);
+    }
+    void timeout(unsigned ms = 120000) {
 #if defined(_WIN32)
-        const DWORD timeout = 120000;
+        const DWORD timeout = ms;
 #else
-        const timeval timeout{120, 0};
+        const timeval timeout{long(ms / 1000), long(ms % 1000) * 1000};
 #endif
-        socket_.option(SOL_SOCKET, SO_RCVTIMEO, timeout);
-        socket_.option(SOL_SOCKET, SO_SNDTIMEO, timeout);
-        socket_.option(IPPROTO_TCP, TCP_NODELAY, 1);
+        socket_->option(SOL_SOCKET, SO_RCVTIMEO, timeout);
+        socket_->option(SOL_SOCKET, SO_SNDTIMEO, timeout);
     }
     bool receive(Frame& frame, const Label* expected = nullptr, bool allow_eof = false) {
         Header b;
         if (!read(b, allow_eof)) return false;
         const auto h = decode(plan_, b, session_, 1);
         if (expected) require(h == *expected, "mismatched response");
-        else (void) response(h); // refuse a response on the worker before allocating
+        else if (h.op != Op::Close) (void) response(h);
         frame.label = h;
         frame.data.resize((size_t) get<uint64_t>(b, 64));
         read(frame.data);
