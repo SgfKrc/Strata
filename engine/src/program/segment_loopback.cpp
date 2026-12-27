@@ -1,7 +1,6 @@
 // The loopback probes and the single-sequence service share one transport and executor.
 #include "segment_tcp.hpp"
 #include "segment_probe.hpp"
-#include "segment_service.hpp"
 #include "strata/artifact/gguf_split.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/expert_source.hpp"
@@ -9,6 +8,7 @@
 #include "strata/program/segment_window.hpp"
 
 #include <charconv>
+#include <chrono>
 #include <iostream>
 #include <optional>
 
@@ -18,6 +18,11 @@ using namespace wire;
 using Tokens = std::vector<int32_t>;
 using History = std::vector<int64_t>;
 using prefill::Prefill;
+using Clock = std::chrono::steady_clock;
+
+uint64_t elapsed_ns(Clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+}
 
 // Compare head tensors on the measurement channel. No KV, checkpoints or
 // reference logits enter the activation stream.
@@ -51,6 +56,7 @@ struct Stage {
     uint64_t base_state = 0;
     uint32_t saved_crc = 0;
     unsigned commits = 0, chunks = 0, cancels = 0, timeouts = 0;
+    uint64_t state_checks = 0, state_check_ns = 0, snapshot_ns = 0, client_ack_ns = 0;
     std::optional<size_t> stop_pos;
     std::string scenario;
     bool serving = false, initialized = false;
@@ -60,21 +66,28 @@ struct Stage {
         history.clear();
         saved = {};
         commits = chunks = cancels = timeouts = 0;
+        state_checks = state_check_ns = snapshot_ns = client_ack_ns = 0;
         stop_pos.reset();
     }
 
     uint64_t digest(core::ConversationCheckpoint* checkpoint = nullptr) {
         if (scenario.empty() && !serving) return 0;
+        const auto started = Clock::now();
         Result got(0, 1, 1, false);
         check(capture(segment, history, got, err, checkpoint), err);
         core::SessionIdentityBuilder state(prefix(history));
         for (const auto& tensor : got.state) observe(state, tensor);
-        return state.digest();
+        const auto value = state.digest();
+        ++state_checks;
+        state_check_ns += elapsed_ns(started);
+        return value;
     }
     void verify(const Tokens& ids, std::span<const float> input, std::span<int32_t> predictions) {
         if (!scenario.empty() || (serving && !segment.layer_begin())) {
+            const auto started = Clock::now();
             base_state = digest(&saved);
             saved_crc = checksum(saved);
+            snapshot_ns += elapsed_ns(started);
         }
         check(window.verify(history.size(), ids, input, predictions, err), err);
     }
@@ -146,13 +159,16 @@ struct Stage {
         if (finish) std::printf("DONE ");
         std::printf("{\"event\":\"service\",\"role\":\"%s\",\"epoch\":%llu,\"cut\":%u,\"n\":%u,\"chunk\":%u,"
                     "\"chunks\":%u,\"commits\":%u,\"pos\":%zu,\"replays\":%u,\"reconnects\":%u,\"bytes_tx\":%llu,"
-                    "\"bytes_rx\":%llu,\"model\":\"%016llx\",\"prefix\":\"%016llx\"",
+                    "\"bytes_rx\":%llu,\"model\":\"%016llx\",\"prefix\":\"%016llx\","
+                    "\"state_checks\":%llu,\"state_check_ns\":%llu",
                     finish ? "tail" : "head", (unsigned long long) channel.epoch, plan.cut, plan.prefill + 1,
                     plan.chunk, chunks, commits, history.size(), replays, channel.reconnects,
                     (unsigned long long) channel.sent, (unsigned long long) channel.received,
-                    (unsigned long long) plan.model, (unsigned long long) prefix(history));
-        if (finish) std::printf(",\"finish\":\"%s\",\"cursor\":%zu", finish, cursor);
-        else std::printf(",\"cancels\":%u", cancels);
+                    (unsigned long long) plan.model, (unsigned long long) prefix(history),
+                    (unsigned long long) state_checks, (unsigned long long) state_check_ns);
+        if (finish) std::printf(",\"finish\":\"%s\",\"cursor\":%zu,\"client_ack_ns\":%llu",
+                                finish, cursor, (unsigned long long) client_ack_ns);
+        else std::printf(",\"cancels\":%u,\"snapshot_ns\":%llu", cancels, (unsigned long long) snapshot_ns);
         std::puts("}");
         require(std::fflush(stdout) == 0, "service output failed");
     }
@@ -184,7 +200,7 @@ struct Stage {
     }
 };
 
-bool worker(Stage& a, const Plan& p, Channel& ch) {
+bool worker(Stage& a, const Plan& p, Channel& ch, service::Fault fault = service::Fault::None) {
     Progress progress;
     Exchange cache;
     Tokens pending;
@@ -246,7 +262,8 @@ bool worker(Stage& a, const Plan& p, Channel& ch) {
     };
     Frame request;
     auto status = progress.status(p, {}, prefix(a.history));
-    uint64_t state = a.digest();
+    std::optional<uint64_t> state;
+    if (!p.defer_checks) state = a.digest();
     bool recovering = false, stalled = false, opening = p.service;
     uint64_t retry_seq = 0;
     for (;;) {
@@ -257,8 +274,9 @@ bool worker(Stage& a, const Plan& p, Channel& ch) {
             opening = false;
             if (recovering) {
                 const auto last = get<uint64_t>(status, 0);
-                require(h.op == Op::Status && (h.seq == last || h.seq == last + 1) && state == a.digest(),
+                require(h.op == Op::Status && (h.seq == last || h.seq == last + 1) && state && *state == a.digest(),
                         "reconnect requires matching session state");
+                if (fault == service::Fault::Retry && ch.reconnects == 1) throw Disconnect("injected STATE loss");
                 ch.send({response(h), status});
                 retry_seq = h.seq;
                 recovering = false;
@@ -280,21 +298,26 @@ bool worker(Stage& a, const Plan& p, Channel& ch) {
                 auto out = execute(frame);
                 if (p.recovery) {
                     status = progress.status(p, frame, prefix(a.history));
-                    state = a.digest();
+                    if (p.defer_checks) state.reset();
+                    else state = a.digest();
                     if (progress.finished && !a.stop_pos) a.stop_pos = progress.pos;
                     drop = !p.service && (h.op == Op::Cancel || (a.scenario == "reconnect" &&
                            ((h.op == Op::Prefill && !h.pos) || (h.op == Op::Verify && h.rows == 8) || progress.finished)));
+                    if (fault == service::Fault::Retry)
+                        drop = (h.op == Op::Prefill && !h.pos) || (h.op == Op::Verify && !a.commits) || progress.finished;
                 }
                 return out;
             });
             if (drop) throw Disconnect("injected response loss");
             ch.send(reply);
         } catch (const Disconnect&) {
+            if (!state) state = a.digest();
             ch.connect();
             recovering = true;
         }
     }
     if (p.service) {
+        require(fault != service::Fault::Closed, "injected CLOSED loss");
         request.label.op = Op::Closed;
         ch.send(request);
         a.done(p, ch, cache.replays);
@@ -329,7 +352,8 @@ struct Peer {
             ++replays;
             return std::move(reply.data);
         }
-        const auto local = tail.digest();
+        std::optional<uint64_t> local;
+        if (!plan.defer_checks) local = tail.digest();
         auto next = tail.history;
         if (op == Op::Prefill)
             for (uint32_t row = 0; row < rows; ++row) next.push_back(get<int32_t>(request.data, row * 4));
@@ -345,7 +369,7 @@ struct Peer {
                     const auto expected = response(query.label);
                     channel.send(query);
                     channel.receive(reply, &expected);
-                    require(local == tail.digest(), "tail changed while disconnected");
+                    require(local && *local == tail.digest(), "tail changed while disconnected");
                     if (reconcile(reply.data, status, after)) ++replays;
                 }
                 channel.send(request);
@@ -360,6 +384,7 @@ struct Peer {
                 return std::move(reply.data);
             } catch (const Disconnect& failure) {
                 if (failure.timeout) ++tail.timeouts;
+                if (!local) local = tail.digest();
                 reconnect = true;
             }
         }
@@ -421,7 +446,11 @@ struct Peer {
         if (plan.service) {
             close.label.op = Op::Closed;
             Frame confirmation;
-            channel.receive(confirmation, &close.label);
+            try {
+                channel.receive(confirmation, &close.label);
+            } catch (const Disconnect&) {
+                throw std::runtime_error("missing CLOSED");
+            }
             require(confirmation == close, "unconfirmed service close");
         }
     }
@@ -510,7 +539,9 @@ void generate(Peer& peer, const service::Request& request, const History& eos) {
         log.publish([&](size_t index, int32_t id) {
             std::printf("T %d %llu %zu\n", id, (unsigned long long) channel.epoch, index);
             if (std::fflush(stdout)) return false;
+            const auto started = Clock::now();
             stop = service::stop(service::line(std::cin, 64), channel.epoch, index);
+            tail.client_ack_ns += elapsed_ns(started);
             return true;
         });
     };
@@ -547,7 +578,7 @@ void generate(Peer& peer, const service::Request& request, const History& eos) {
     tail.done(peer.plan, channel, peer.replays, finish, log.cursor());
 }
 
-void serve(Stage& stage, Plan& plan, Channel& channel, Session session, const History& eos, bool head) {
+void serve(Stage& stage, Plan& plan, Channel& channel, Session session, const service::Options& options, bool head) {
     require(core::Verifier::nan_guard_on(), "service requires the non-finite logits guard");
     if (!head) {
         std::printf("READY %u ack\n", plan.context);
@@ -555,7 +586,7 @@ void serve(Stage& stage, Plan& plan, Channel& channel, Session session, const Hi
     }
     for (;;) {
         if (head) {
-            if (!worker(stage, plan, channel)) return;
+            if (!worker(stage, plan, channel, options.fault)) return;
         } else {
             const auto command = service::line(std::cin, 32 + 12 * plan.context);
             if (command == "QUIT") {
@@ -565,7 +596,7 @@ void serve(Stage& stage, Plan& plan, Channel& channel, Session session, const Hi
             const auto request = service::parse(command, plan.context, plan.vocab);
             plan.prefill = uint32_t(request.prompt.size() - 1);
             Peer peer{stage, plan, channel, session};
-            generate(peer, request, eos);
+            generate(peer, request, options.eos);
         }
         stage.reset();
         channel.next_epoch();
@@ -574,7 +605,7 @@ void serve(Stage& stage, Plan& plan, Channel& channel, Session session, const Hi
 }  // namespace
 
 void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, int64_t chunk,
-              const std::string& hex, uint16_t port, const std::string& scenario, const History& eos) {
+              const std::string& hex, uint16_t port, const std::string& scenario, const service::Options& options) {
     require(scenario.empty() || scenario == "bad-checkpoint" || scenario == "reconnect" || scenario == "limit" ||
             scenario == "eos-first" || scenario == "eos-window" || scenario == "cancel-first" || scenario == "cancel",
             "unknown recovery scenario");
@@ -585,12 +616,13 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
         if (parsed.ec != std::errc{} || parsed.ptr != at + 2) throw std::invalid_argument("invalid session ID");
     }
     const auto& g = core::kCompiledGeometry;
-    const bool serving = !eos.empty();
+    const bool serving = !options.eos.empty();
     const auto n = serving ? 0u : uint32_t(prompt.size() - 1);
     if ((!serving && prompt.size() + Plan::width + 1 > (size_t) base.max_context) || session == Session{})
         throw std::invalid_argument("invalid context or empty session");
     Plan p{0, uint32_t(cut), uint32_t(base.max_context), uint32_t(chunk), n, uint32_t(g.n_vocab),
-           uint32_t(g.hc_dim() * 4), uint32_t(core::Verifier::handoff_floats(g) * 4), serving || !scenario.empty(), serving};
+           uint32_t(g.hc_dim() * 4), uint32_t(core::Verifier::handoff_floats(g) * 4), serving || !scenario.empty(),
+           serving, options.defer_checks};
     require(uint64_t(p.chunk) * p.residual <= p.cap, "chunk exceeds frame cap");
     Result rows(port ? n : 0, chunk, g.hc_dim(), true);
     std::vector<Result> ref;
@@ -601,7 +633,7 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
     stage.scenario = scenario;
     stage.serving = serving;
     p.model = stage.open(base, cut, !port);
-    if (serving) serve(stage, p, ch, session, eos, !port);
+    if (serving) serve(stage, p, ch, session, options, !port);
     else if (port) coordinator(stage, p, ch, session, prompt, rows, ref);
     else worker(stage, p, ch);
 }

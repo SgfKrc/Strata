@@ -27,6 +27,7 @@ struct Plan {
     uint32_t cut, context, chunk, prefill, vocab, residual, native;  // row sizes in bytes
     bool recovery = false;
     bool service = false;
+    bool defer_checks = false;
     static constexpr uint32_t cap = 16u << 20;
     static constexpr uint32_t width = kernels::kVerifyNarrowT;
     size_t decision_bytes() const { return recovery ? 24 : 16; }
@@ -82,7 +83,9 @@ inline Bytes hello(const Plan& p) {
     put(b, 0, p.model);
     put(b, 8, p.cut); put(b, 12, p.context); put(b, 16, p.chunk); put(b, 20, p.prefill);
     put(b, 24, p.vocab); put(b, 28, p.residual); put(b, 32, p.native);
-    put(b, 36, p.service ? 1u : p.width); put(b, 40, p.cap); put(b, 44, p.service ? 3u : p.recovery ? 2u : 1u);
+    require(!p.defer_checks || (p.service && p.recovery), "deferred checks require service recovery");
+    put(b, 36, p.service ? 1u : p.width); put(b, 40, p.cap);
+    put(b, 44, p.defer_checks ? 4u : p.service ? 3u : p.recovery ? 2u : 1u);
     return b;
 }
 struct Shape { Format format; uint64_t bytes; };

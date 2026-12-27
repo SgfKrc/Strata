@@ -10,6 +10,14 @@
 
 namespace strata::program::service {
 
+enum class Fault { None, Retry, Closed };
+
+struct Options {
+    std::vector<int64_t> eos;
+    bool defer_checks = false;
+    Fault fault = Fault::None;
+};
+
 template<class T> T number(std::string_view text) {
     T value{};
     const auto end = text.data() + text.size();

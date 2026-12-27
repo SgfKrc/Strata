@@ -286,6 +286,15 @@ static void check_service() {
     put(start.data, 20, 5u);
     admit(plan, start, crc32c(start.data));
     expect(plan.prefill == 5, "admit new prompt length");
+    auto deferred = plan;
+    deferred.defer_checks = true;
+    rejects([&] { admit(deferred, start, crc32c(start.data)); }, "reject eager peer");
+    auto lazy = start;
+    lazy.data = hello(deferred);
+    admit(deferred, lazy, crc32c(lazy.data));
+    rejects([&] { admit(plan, lazy, crc32c(lazy.data)); }, "reject deferred peer");
+    deferred.service = false;
+    rejects([&] { hello(deferred); }, "no deferred checks on reference probes");
     for (auto [offset, value] : {std::pair{20, 32u}, {8, 2u}, {44, 2u}, {36, 8u}}) {
         auto wrong = start;
         put(wrong.data, offset, value);

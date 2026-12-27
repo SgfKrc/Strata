@@ -1,7 +1,6 @@
 // K-Strata P1.2. Default: dump one ordinary prefill. --check: compare whole,
 // native split and external handoff in sequence. --windows checks linear commits.
 #include "segment_probe.hpp"
-#include "segment_service.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/native_head.hpp"
@@ -27,7 +26,8 @@ using strata::program::SegmentOptions;
 using parity::fail;
 using parity::Result;
 using parity::Path;
-using strata::program::service::number;
+namespace service = strata::program::service;
+using service::number;
 
 struct Options {
     SegmentOptions base;
@@ -37,7 +37,7 @@ struct Options {
     bool check = false;
     bool windows = false;
     bool serve = false;
-    std::vector<int64_t> eos;
+    service::Options service;
     std::string session, scenario;
     int port = -1;
 };
@@ -45,7 +45,8 @@ struct Options {
 void usage() {
     std::fprintf(stderr, "usage: segment_prefill_probe --pack DIR --native-dense-gguf FILE --ple-gguf FILE "
                          "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N] "
-                         "[--check | --windows | --loopback PORT --session HEX32 [--recover SCENARIO | --serve [--eos-ids IDS]]] "
+                         "[--check | --windows | --loopback PORT --session HEX32 [--recover SCENARIO | "
+                         "--serve [--eos-ids IDS] [--defer-state-checks] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
 }
 
@@ -58,6 +59,7 @@ Options parse(int argc, char** argv) {
         if (key == "--check") { o.check = true; continue; }
         if (key == "--windows") { o.windows = true; continue; }
         if (key == "--serve") { o.serve = true; continue; }
+        if (key == "--defer-state-checks") { o.service.defer_checks = true; continue; }
         if (++i == argc) throw std::invalid_argument("missing option value");
         const char* value = argv[i];
         if (key == "--pack") o.base.pack = value;
@@ -71,13 +73,19 @@ Options parse(int argc, char** argv) {
         else if (key == "--recover") o.scenario = value;
         else if (key == "--n") n = number<int64_t>(value);
         else if (key == "--dump") o.dump = value;
-        else if (key == "--tokens" || key == "--eos-ids") {
-            const auto ids = strata::program::service::tokens(value, core::kCompiledGeometry.n_vocab);
-            auto& dest = key == "--tokens" ? o.ids : o.eos;
+        else if (key == "--service-fault") {
+            if (std::string_view(value) == "retry") o.service.fault = service::Fault::Retry;
+            else if (std::string_view(value) == "closed") o.service.fault = service::Fault::Closed;
+            else throw std::invalid_argument("unknown service fault");
+        } else if (key == "--tokens" || key == "--eos-ids") {
+            const auto ids = service::tokens(value, core::kCompiledGeometry.n_vocab);
+            auto& dest = key == "--tokens" ? o.ids : o.service.eos;
             dest.insert(dest.end(), ids.begin(), ids.end());
         } else throw std::invalid_argument("unknown argument " + std::string(key));
     }
-    if ((o.serve && (o.port < 0 || n >= 0 || !o.ids.empty() || !o.scenario.empty())) || (!o.serve && !o.eos.empty()))
+    if (!o.serve && (!o.service.eos.empty() || o.service.defer_checks || o.service.fault != service::Fault::None))
+        throw std::invalid_argument("service options require --serve");
+    if (o.serve && (o.port < 0 || n >= 0 || !o.ids.empty() || !o.scenario.empty()))
         throw std::invalid_argument("--serve needs --loopback and reads GEN requests instead of probe cases");
     if ((o.port < 0 && (!o.session.empty() || !o.scenario.empty())) || (o.port >= 0 && (o.session.size() != 32 || !o.cut ||
         o.check || o.windows || !o.dump.empty() || o.chunk > 512)))
@@ -92,7 +100,7 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument(err);
     if (o.serve) {
         if (o.chunk < 1) throw std::invalid_argument("empty service chunk");
-        if (o.eos.empty()) o.eos = {248044, 248046};
+        if (o.service.eos.empty()) o.service.eos = {248044, 248046};
         return o;
     }
     if (o.ids.empty()) o.ids = {785, 2701, 9030, 525, 504};
@@ -313,7 +321,7 @@ int main(int argc, char** argv) try {
     const auto o = parse(argc, argv);
     fixed_settings();
     if (o.port >= 0) {
-        parity::loopback(o.base, o.cut, o.ids, o.chunk, o.session, (uint16_t) o.port, o.scenario, o.eos);
+        parity::loopback(o.base, o.cut, o.ids, o.chunk, o.session, (uint16_t) o.port, o.scenario, o.service);
         return 0;
     }
     if (o.windows) {
