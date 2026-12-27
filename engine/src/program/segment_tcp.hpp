@@ -94,7 +94,7 @@ class Channel {
     Network network_;
     std::optional<Socket> server_, socket_;
     uint16_t port_;
-    const Plan& plan_;
+    Plan& plan_;
     Session session_;
 
     bool read(std::span<uint8_t> dst, bool allow_eof = false) {
@@ -131,8 +131,15 @@ class Channel {
 public:
     uint64_t sent = 0, received = 0;
     unsigned reconnects = 0;
-    Channel(uint16_t port, const Plan& p, Session session) : port_(port), plan_(p), session_(session) {
+    uint64_t epoch = 1;
+    Channel(uint16_t port, Plan& p, Session session) : port_(port), plan_(p), session_(session) {
         connect();
+    }
+    void next_epoch() {
+        require(plan_.service && epoch < UINT64_MAX, "invalid service epoch");
+        ++epoch;
+        sent = received = reconnects = 0;
+        plan_.prefill = 0;
     }
     void connect() {
         if (socket_) {
@@ -154,16 +161,24 @@ public:
         socket_->option(SOL_SOCKET, SO_RCVTIMEO, timeout);
         socket_->option(SOL_SOCKET, SO_SNDTIMEO, timeout);
     }
-    bool receive(Frame& frame, const Label* expected = nullptr, bool allow_eof = false) {
+    bool receive(Frame& frame, const Label* expected = nullptr, bool allow_eof = false, bool opening = false) {
         Header b;
-        if (!read(b, allow_eof)) return false;
-        const auto h = decode(plan_, b, session_, 1);
+        if (opening && !reconnects) {
+            timeout(0);
+            read(std::span(b).first(1));
+            timeout();
+            read(std::span(b).subspan(1));
+        } else if (!read(b, allow_eof)) return false;
+        const auto h = decode(plan_, b, session_, epoch);
         if (expected) require(h == *expected, "mismatched response");
+        else if (opening) require(h.op == Op::Hello || h.op == Op::Status || h.op == Op::Quit, "expected service start");
         else if (h.op != Op::Close) (void) response(h);
         frame.label = h;
         frame.data.resize((size_t) get<uint64_t>(b, 64));
         read(frame.data);
-        validate(plan_, frame, get<uint32_t>(b, 72));
+        const auto crc = get<uint32_t>(b, 72);
+        if (opening && h.op != Op::Quit) admit(plan_, frame, crc);
+        else validate(plan_, frame, crc);
         return true;
     }
     void send(const Frame& f) {

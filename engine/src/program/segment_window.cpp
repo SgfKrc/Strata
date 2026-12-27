@@ -125,6 +125,7 @@ bool SegmentWindow::verify(int64_t pos, std::span<const int32_t> tokens, std::sp
     return cursor_.verify(pos, tokens.size(), seg_->handoff().rows(), seg_->session().max_cells, [&] {
         if (!input.empty()) std::memmove(seg_->handoff().host(), input.data(), input.size_bytes());
         if (!ver_.run((int) tokens.size(), tokens.data(), pos, serve, &dispatch_, predictions.data(), err)) return false;
+        if (ver_.nonfinite_row() >= 0) { err = "window: non-finite logits"; return false; }
         if (!ver_.commit_deferred()) { err = "window: unexpected self-commit"; return false; }
         if (dispatch_.failed || (next_ && next_->dispatch_.failed)) {
             const auto& d = dispatch_.failed ? dispatch_ : next_->dispatch_;

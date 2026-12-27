@@ -161,6 +161,23 @@ struct LayerSegment::Impl {
     core::ModelGeometry geom;   // the model file's geometry (open)
     std::unique_ptr<SegmentExperts> experts;
     SegmentStats stats;
+
+    bool zero(std::string& err) {
+        core::session_zero(ss, geom, nullptr, (void*) stream);
+        for (int64_t index = 0; index < ss.qsa_alloc; ++index) {
+            auto& state = ss.qsa_states[ss.qsa_ord0 + index];
+            if (cudaMemsetAsync(state.idx_block_pos, 0, sizeof(*state.idx_block_pos), stream) != cudaSuccess) {
+                err = "segment: initializing the indexer position failed";
+                return false;
+            }
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            cudaGetLastError();
+            err = "segment: zeroing the session failed";
+            return false;
+        }
+        return true;
+    }
 };
 
 LayerSegment::LayerSegment() : impl_(std::make_unique<Impl>()) {}
@@ -178,6 +195,15 @@ void* LayerSegment::stream() const { return (void*) impl_->stream; }
 core::ExpertSource* LayerSegment::experts() const { return impl_->experts.get(); }
 const core::NativeHead* LayerSegment::output_head() const {
     return is_open() && impl_->head.loaded() ? &impl_->head : nullptr;
+}
+
+bool LayerSegment::reset_session(std::string& err) {
+    if (!is_open()) {
+        err = "segment: reset on a closed segment";
+        return false;
+    }
+    const core::OnDevice on_device(impl_->device);
+    return impl_->zero(err);
 }
 
 bool LayerSegment::open_experts(std::string& err) {
@@ -414,9 +440,11 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
     }
     const int64_t K = g.n_expert_used;
     s.session_len = core::session_bytes(g, o.max_context, K, lb, le, nullptr);
-    if (cudaMalloc(&s.session_buf, (size_t) s.session_len) != cudaSuccess) {
-        cudaGetLastError();
-        err = "segment: the session state (" + std::to_string((unsigned long long) s.session_len) + " bytes) does not fit";
+    const bool over_budget = s.session_len > o.session_budget_bytes;
+    if (over_budget || cudaMalloc(&s.session_buf, (size_t) s.session_len) != cudaSuccess) {
+        if (!over_budget) cudaGetLastError();
+        err = "segment: the session state (" + std::to_string(s.session_len) + " bytes) does not fit";
+        if (over_budget) err += " the session budget";
         return fail();
     }
     if (core::session_init(g, o.max_context, K, s.session_buf, s.ss, lb, le, nullptr) == 0) {
@@ -424,20 +452,7 @@ bool LayerSegment::open(const SegmentOptions& o, std::string& err) {
         return fail();
     }
     s.ss.ple.hist = s.ss.ple_hist;
-    core::session_zero(s.ss, g, nullptr, (void*) s.stream);
-    // The native indexer writes block_pos only after the first full block.
-    for (int64_t j = 0; j < s.ss.qsa_alloc; ++j) {
-        auto& st = s.ss.qsa_states[s.ss.qsa_ord0 + j];
-        if (cudaMemsetAsync(st.idx_block_pos, 0, sizeof(*st.idx_block_pos), s.stream) != cudaSuccess) {
-            err = "segment: initializing the indexer position failed";
-            return fail();
-        }
-    }
-    if (cudaStreamSynchronize(s.stream) != cudaSuccess) {
-        cudaGetLastError();
-        err = "segment: zeroing the session failed";
-        return fail();
-    }
+    if (!s.zero(err)) return fail();
 
     if (!s.handoff.allocate(core::Verifier::handoff_floats(g), o.handoff_rows, err)) return fail();
 
@@ -474,8 +489,8 @@ void LayerSegment::close() {
         delete[] s.ss.qsa_states;
         cudaFree(s.session_buf);
         s.session_buf = nullptr;
-        s.session_len = 0;
     }
+    s.session_len = 0;
     s.ss = core::SessionState{};   // also drops a PLE wiring left by an open that failed before session_init
     if (s.ple_table.is_open()) s.ple_table.close();
     if (s.ple_emb_dev != nullptr) { cudaFree(s.ple_emb_dev); s.ple_emb_dev = nullptr; }

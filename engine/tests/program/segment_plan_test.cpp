@@ -2,9 +2,11 @@
 #include "strata/program/segment.hpp"
 #include "strata/program/segment_wire.hpp"
 #include "../../src/program/segment_parity.hpp"
+#include "../../src/program/segment_service.hpp"
 
 #include <cstdio>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -260,7 +262,47 @@ static void check_wire() {
     rejects([&] { log.publish(deliver); }, "never resend an ambiguous delivery");
 }
 
+static void check_service() {
+    using namespace strata::program::wire;
+    namespace service = strata::program::service;
+    auto rejects = [](auto attempt, const char* what) {
+        try { attempt(); } catch (const std::exception&) { return; }
+        expect(false, what);
+    };
+    const auto request = service::parse("GEN 3 0,2", 4, 3);
+    expect(request.limit == 3 && request.prompt == std::vector<int64_t>{0,2}, "last prediction need not fit as input");
+    for (const auto* invalid : {"", "GEN 1", "GEN 0 1", "GEN 1 ", "GEN 1 -1", "GEN 1 3", "GEN 1 1,", "GEN 4 0,2",
+                                "GEN 1 1 2", "GEN 4294967296 1", "ACK 1 1"})
+        rejects([&] { service::parse(invalid, 4, 3); }, "invalid GEN");
+    std::istringstream stream("QUIT\nhello\n");
+    expect(service::line(stream, 4) == "QUIT", "bounded command");
+    rejects([&] { service::line(stream, 4); }, "oversized input");
+    expect(!service::stop("ACK 2 1", 2, 1) && service::stop("STOP 2 1", 2, 1), "client acknowledgement");
+    for (const auto* invalid : {"STOP 1 1", "ACK 2 0", "ACK 2 2", "ACK 2 1 x", "QUIT"})
+        rejects([&] { service::stop(invalid, 2, 1); }, "unconfirmed or stale output");
+    Plan plan{45, 3, 32, 4, 0, 256, 8, 16, true, true};
+    Session session{1};
+    Frame start{{session, 2, 1, 0, 0, Op::Hello}, hello(plan)};
+    put(start.data, 20, 5u);
+    admit(plan, start, crc32c(start.data));
+    expect(plan.prefill == 5, "admit new prompt length");
+    for (auto [offset, value] : {std::pair{20, 32u}, {8, 2u}, {44, 2u}, {36, 8u}}) {
+        auto wrong = start;
+        put(wrong.data, offset, value);
+        rejects([&] { admit(plan, wrong, crc32c(wrong.data)); }, "refuse incompatible service plan");
+        expect(plan.prefill == 5, "failed handshake cannot change plan");
+    }
+    rejects([&] { shape(plan, {session, 2, 2, 0, 2, Op::Verify}); }, "service requires T=1");
+    rejects([&] { shape(plan, {session, 2, 2, 0, 0, Op::Resume}); }, "no implicit service history");
+    rejects([&] { shape(plan, {session, 2, 2, 0, 0, Op::Quit}); }, "no mid-request shutdown");
+    expect(shape(plan, {session, 2, 4, 1, 0, Op::Closed}).bytes == 8, "echo prefix before retiring epoch");
+    plan.service = false;
+    rejects([&] { shape(plan, {session, 2, 4, 1, 0, Op::Closed}); }, "service reply on probe channel");
+    rejects([&] { decode(plan, encode(plan, start), session, 3); }, "previous service request");
+}
+
 int main() {
+    check_service();
     check_wire();
     check_windows();
     check_pages();

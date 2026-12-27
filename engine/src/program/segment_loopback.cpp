@@ -1,7 +1,7 @@
-// Loopback probe. The head handles v1 requests only. The tail runs the serial
-// reference before opening the connection, then drives a single sequence.
+// The loopback probes and the single-sequence service share one transport and executor.
 #include "segment_tcp.hpp"
 #include "segment_probe.hpp"
+#include "segment_service.hpp"
 #include "strata/artifact/gguf_split.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/expert_source.hpp"
@@ -9,6 +9,7 @@
 #include "strata/program/segment_window.hpp"
 
 #include <charconv>
+#include <iostream>
 #include <optional>
 
 namespace strata::program::parity {
@@ -52,9 +53,18 @@ struct Stage {
     unsigned commits = 0, chunks = 0, cancels = 0, timeouts = 0;
     std::optional<size_t> stop_pos;
     std::string scenario;
+    bool serving = false, initialized = false;
+
+    void reset() {
+        check(window.resume(0, err) && segment.reset_session(err), err);
+        history.clear();
+        saved = {};
+        commits = chunks = cancels = timeouts = 0;
+        stop_pos.reset();
+    }
 
     uint64_t digest(core::ConversationCheckpoint* checkpoint = nullptr) {
-        if (scenario.empty()) return 0;
+        if (scenario.empty() && !serving) return 0;
         Result got(0, 1, 1, false);
         check(capture(segment, history, got, err, checkpoint), err);
         core::SessionIdentityBuilder state(prefix(history));
@@ -62,7 +72,7 @@ struct Stage {
         return state.digest();
     }
     void verify(const Tokens& ids, std::span<const float> input, std::span<int32_t> predictions) {
-        if (!scenario.empty()) {
+        if (!scenario.empty() || (serving && !segment.layer_begin())) {
             base_state = digest(&saved);
             saved_crc = checksum(saved);
         }
@@ -118,14 +128,33 @@ struct Stage {
     }
     void begin_windows() {
         prompt.reset();
-        check(window.init(segment, pool, history.size(), err), err);
+        if (initialized) check(window.resume(history.size(), err), err);
+        else {
+            check(window.init(segment, pool, history.size(), err), err);
+            initialized = true;
+        }
     }
-    void commit(const Tokens& ids, uint32_t keep, Result& got) {
+    void commit(const Tokens& ids, uint32_t keep, Result* got = nullptr) {
         check(window.commit(history.size(), keep, err), err);
         history.insert(history.end(), ids.begin(), ids.begin() + keep);
         require(window.position() == (int64_t) history.size(), "wrong commit position");
-        check(capture(segment, history, got, err), err);
+        if (got) check(capture(segment, history, *got, err), err);
         ++commits;
+    }
+    void done(const Plan& plan, const Channel& channel, unsigned replays, const char* finish = nullptr,
+              size_t cursor = 0) const {
+        if (finish) std::printf("DONE ");
+        std::printf("{\"event\":\"service\",\"role\":\"%s\",\"epoch\":%llu,\"cut\":%u,\"n\":%u,\"chunk\":%u,"
+                    "\"chunks\":%u,\"commits\":%u,\"pos\":%zu,\"replays\":%u,\"reconnects\":%u,\"bytes_tx\":%llu,"
+                    "\"bytes_rx\":%llu,\"model\":\"%016llx\",\"prefix\":\"%016llx\"",
+                    finish ? "tail" : "head", (unsigned long long) channel.epoch, plan.cut, plan.prefill + 1,
+                    plan.chunk, chunks, commits, history.size(), replays, channel.reconnects,
+                    (unsigned long long) channel.sent, (unsigned long long) channel.received,
+                    (unsigned long long) plan.model, (unsigned long long) prefix(history));
+        if (finish) std::printf(",\"finish\":\"%s\",\"cursor\":%zu", finish, cursor);
+        else std::printf(",\"cancels\":%u", cancels);
+        std::puts("}");
+        require(std::fflush(stdout) == 0, "service output failed");
     }
     void report(const Plan& p, const Channel& ch, unsigned replays, const Tokens& greedy, size_t count,
                 const DecisionLog* log = nullptr) const {
@@ -155,7 +184,7 @@ struct Stage {
     }
 };
 
-void worker(Stage& a, const Plan& p, Channel& ch) {
+bool worker(Stage& a, const Plan& p, Channel& ch) {
     Progress progress;
     Exchange cache;
     Tokens pending;
@@ -186,13 +215,16 @@ void worker(Stage& a, const Plan& p, Channel& ch) {
                 next.insert(next.end(), pending.begin(), pending.begin() + keep);
                 require(get<uint64_t>(f.data, 16) == prefix(next), "wrong decision prefix");
             }
-            Result got(0, 1, 1, false);
-            a.commit(pending, keep, got);
-            for (const auto& t : got.state) observe(a.head_state, t);
+            if (p.service) a.commit(pending, keep);
+            else {
+                Result got(0, 1, 1, false);
+                a.commit(pending, keep, &got);
+                for (const auto& t : got.state) observe(a.head_state, t);
+            }
         }
         require(h.pos == a.history.size(), "head position mismatch");
         Bytes out(p.decision_bytes());
-        if (p.recovery) put(out, 16, a.head_state.digest());
+        if (p.recovery) put(out, 16, p.service ? prefix(a.history) : a.head_state.digest());
         if (h.op == Op::Drain || h.op == Op::Cancel || h.op == Op::Resume) {
             require(get<uint64_t>(f.data, h.op == Op::Resume ? 0 : 16) == prefix(a.history), "wrong prefix");
             if (h.op == Op::Cancel) {
@@ -215,12 +247,14 @@ void worker(Stage& a, const Plan& p, Channel& ch) {
     Frame request;
     auto status = progress.status(p, {}, prefix(a.history));
     uint64_t state = a.digest();
-    bool recovering = false, stalled = false;
+    bool recovering = false, stalled = false, opening = p.service;
     uint64_t retry_seq = 0;
     for (;;) {
         try {
-            if (!ch.receive(request, nullptr, progress.finished && !p.recovery)) break;
+            if (!ch.receive(request, nullptr, progress.finished && !p.recovery, opening)) break;
             const auto h = request.label;
+            if (opening && h.op == Op::Quit && !recovering) return false;
+            opening = false;
             if (recovering) {
                 const auto last = get<uint64_t>(status, 0);
                 require(h.op == Op::Status && (h.seq == last || h.seq == last + 1) && state == a.digest(),
@@ -248,8 +282,8 @@ void worker(Stage& a, const Plan& p, Channel& ch) {
                     status = progress.status(p, frame, prefix(a.history));
                     state = a.digest();
                     if (progress.finished && !a.stop_pos) a.stop_pos = progress.pos;
-                    drop = h.op == Op::Cancel || (a.scenario == "reconnect" &&
-                           ((h.op == Op::Prefill && !h.pos) || (h.op == Op::Verify && h.rows == 8) || progress.finished));
+                    drop = !p.service && (h.op == Op::Cancel || (a.scenario == "reconnect" &&
+                           ((h.op == Op::Prefill && !h.pos) || (h.op == Op::Verify && h.rows == 8) || progress.finished)));
                 }
                 return out;
             });
@@ -260,7 +294,12 @@ void worker(Stage& a, const Plan& p, Channel& ch) {
             recovering = true;
         }
     }
-    a.report(p, ch, cache.replays, {}, 0);
+    if (p.service) {
+        request.label.op = Op::Closed;
+        ch.send(request);
+        a.done(p, ch, cache.replays);
+    } else a.report(p, ch, cache.replays, {}, 0);
+    return true;
 }
 
 struct Peer {
@@ -272,9 +311,11 @@ struct Peer {
     Bytes status = progress.status(plan, {}, prefix({}));
     uint64_t seq = 0;
     unsigned replays = 0;
+    uint64_t decision = 0;
+    uint32_t keep = 0;
 
     Bytes call(Op op, uint32_t rows, Bytes data) {
-        const Frame request{{session, 1, ++seq, tail.history.size(), rows, op}, std::move(data)};
+        const Frame request{{session, channel.epoch, ++seq, tail.history.size(), rows, op}, std::move(data)};
         const auto answer = response(request.label);
         Frame reply;
         if (!plan.recovery) {
@@ -300,7 +341,7 @@ struct Peer {
             try {
                 if (reconnect) {
                     channel.connect();
-                    const Frame query{{session, 1, seq, tail.history.size(), 0, Op::Status}, hello(plan)};
+                    const Frame query{{session, channel.epoch, seq, tail.history.size(), 0, Op::Status}, hello(plan)};
                     const auto expected = response(query.label);
                     channel.send(query);
                     channel.receive(reply, &expected);
@@ -311,8 +352,10 @@ struct Peer {
                 if (!reconnect && tail.scenario == "reconnect" && op == Op::Verify && rows == 3)
                     channel.timeout(250);
                 channel.receive(reply, &answer);
-                if (answer.op == Op::Ack || answer.op == Op::Result)
-                    require(get<uint64_t>(reply.data, 16) == tail.head_state.digest(), "head commit state mismatch");
+                if (answer.op == Op::Ack || answer.op == Op::Result) {
+                    const auto expected = plan.service ? prefix(tail.history) : tail.head_state.digest();
+                    require(get<uint64_t>(reply.data, 16) == expected, "head commit state mismatch");
+                }
                 status = std::move(after);
                 return std::move(reply.data);
             } catch (const Disconnect& failure) {
@@ -321,12 +364,66 @@ struct Peer {
             }
         }
     }
+    void barrier(Op op) {
+        Bytes data(op == Op::Resume ? 8 : 24);
+        if (op != Op::Resume) {
+            put(data, 0, decision);
+            put(data, 8, keep);
+        }
+        put(data, data.size() - 8, prefix(tail.history));
+        auto ack = call(op, 0, std::move(data));
+        require(get<uint64_t>(ack, 0) == tail.history.size() && get<uint64_t>(ack, 8) == prefix(tail.history), "wrong ACK");
+        decision = keep = 0;
+    }
+    void start(const History& prompt, Result* expected = nullptr) {
+        call(Op::Hello, 0, hello(plan));
+        if (plan.prefill) {
+            Result got(expected ? plan.prefill : 0, plan.chunk, plan.residual / 4, true);
+            tail.init_prompt(plan, {}, expected ? &got : nullptr);
+            for (uint32_t pos = 0; pos < plan.prefill; pos += plan.chunk) {
+                const auto count = std::min(plan.chunk, plan.prefill - pos);
+                Bytes data(count * 4);
+                for (uint32_t row = 0; row < count; ++row) put<int32_t>(data, row * 4, int32_t(prompt[pos + row]));
+                auto hidden = call(Op::Prefill, count, std::move(data));
+                std::vector<float> rows(hidden.size() / sizeof(float));
+                std::memcpy(rows.data(), hidden.data(), hidden.size());
+                tail.chunk(plan, {prompt.data() + pos, count}, rows.data());
+            }
+            if (expected) {
+                const auto width = expected->output.width;
+                check(got.complete(tail.err) && expected->complete(tail.err) &&
+                      same(expected->boundary.data, got.boundary.data, "boundary", tail.err, width) &&
+                      same(expected->output.data, got.output.data, "output", tail.err, width), tail.err);
+            }
+            barrier(Op::Drain);
+        }
+        tail.begin_windows();
+    }
+    std::vector<float> verify(const Tokens& ids) {
+        const size_t offset = plan.decision_bytes();
+        Bytes data(offset + ids.size() * 4);
+        put(data, 0, decision); put(data, 8, keep);
+        if (plan.recovery) put(data, 16, prefix(tail.history));
+        std::memcpy(data.data() + offset, ids.data(), ids.size() * 4);
+        auto answer = call(Op::Verify, uint32_t(ids.size()), std::move(data));
+        require(get<uint64_t>(answer, 0) == decision && get<uint64_t>(answer, 8) == tail.history.size(), "wrong decision ACK");
+        std::vector<float> hand((answer.size() - offset) / sizeof(float));
+        std::memcpy(hand.data(), answer.data() + offset, hand.size() * sizeof(float));
+        return hand;
+    }
     void close() {
         if (!plan.recovery) return;
         require(progress.finished, "missing terminal ACK");
         Bytes data(8);
         put(data, 0, prefix(tail.history));
-        channel.send({{session, 1, seq + 1, tail.history.size(), 0, Op::Close}, std::move(data)});
+        Frame close{{session, channel.epoch, seq + 1, tail.history.size(), 0, Op::Close}, std::move(data)};
+        channel.send(close);
+        if (plan.service) {
+            close.label.op = Op::Closed;
+            Frame confirmation;
+            channel.receive(confirmation, &close.label);
+            require(confirmation == close, "unconfirmed service close");
+        }
     }
 };
 
@@ -335,9 +432,7 @@ void coordinator(Stage& b, const Plan& p, Channel& ch, Session session, const Hi
     Peer peer{b, p, ch, session};
     DecisionLog log;
     Tokens greedy;
-    uint64_t decision = 0;
-    uint32_t keep = 0;
-    auto publish = [&] {
+    auto publish = [&](uint64_t decision) {
         if (decision) log.confirm(decision);
         log.publish([&](size_t index, int32_t id) {
             if (index != greedy.size() + 1 || id != ref.at(index - 1).greedy) return false;
@@ -346,37 +441,11 @@ void coordinator(Stage& b, const Plan& p, Channel& ch, Session session, const Hi
         });
     };
     auto barrier = [&](Op op) {
-        Bytes data(op == Op::Resume ? 8 : 24);
-        if (op != Op::Resume) {
-            put(data, 0, decision);
-            put(data, 8, keep);
-        }
-        put(data, data.size() - 8, prefix(b.history));
-        auto ack = peer.call(op, 0, std::move(data));
-        require(get<uint64_t>(ack, 0) == b.history.size() && get<uint64_t>(ack, 8) == prefix(b.history), "wrong ACK");
-        if (op == Op::Drain) publish();
-        decision = keep = 0;
+        const auto decision = peer.decision;
+        peer.barrier(op);
+        if (op == Op::Drain) publish(decision);
     };
-    peer.call(Op::Hello, 0, hello(p));
-    if (p.prefill) {
-        Result got(p.prefill, p.chunk, p.residual / 4, true);
-        b.init_prompt(p, {}, &got);
-        for (uint32_t pos = 0; pos < p.prefill; pos += p.chunk) {
-            const auto n = std::min(p.chunk, p.prefill - pos);
-            Bytes data(n * 4);
-            for (uint32_t i = 0; i < n; ++i) put<int32_t>(data, i * 4, int32_t(prompt[pos + i]));
-            auto hidden = peer.call(Op::Prefill, n, std::move(data));
-            std::vector<float> rows(hidden.size() / sizeof(float));
-            std::memcpy(rows.data(), hidden.data(), hidden.size());
-            b.chunk(p, {prompt.data() + pos, n}, rows.data());
-        }
-        const auto width = expected.output.width;
-        check(got.complete(b.err) && expected.complete(b.err) &&
-              same(expected.boundary.data, got.boundary.data, "boundary", b.err, width) &&
-              same(expected.output.data, got.output.data, "output", b.err, width), b.err);
-        barrier(Op::Drain);
-    }
-    b.begin_windows();
+    peer.start(prompt, &expected);
     const size_t state_count = ref.front().state.size();
     const auto eos = b.scenario == "eos-first" ? ref.front().greedy : b.scenario == "eos-window" ? ref.at(3).greedy : -1;
     const size_t limit = b.scenario == "limit" ? 1 : ref.size();
@@ -386,35 +455,30 @@ void coordinator(Stage& b, const Plan& p, Channel& ch, Session session, const Hi
         ids[0] = offset ? log.output().back() : int32_t(prompt.back());
         for (int i = 1; i < t; ++i) ids[i] = int32_t(ref.at(offset + i - 1).greedy);
         if (accepted < t) ids[accepted] = (ids[accepted] + 1) % p.vocab;
-        Bytes data(p.decision_bytes() + ids.size() * 4);
-        put(data, 0, decision); put(data, 8, keep);
-        if (p.recovery) put(data, 16, prefix(b.history));
-        std::memcpy(data.data() + p.decision_bytes(), ids.data(), ids.size() * 4);
-        auto answer = peer.call(Op::Verify, t, std::move(data));
-        require(get<uint64_t>(answer, 0) == decision && get<uint64_t>(answer, 8) == b.history.size(), "wrong decision ACK");
-        publish();
-        std::vector<float> hand((answer.size() - p.decision_bytes()) / 4);
-        std::memcpy(hand.data(), answer.data() + p.decision_bytes(), hand.size() * sizeof(float));
+        auto hand = peer.verify(ids);
+        publish(peer.decision);
         b.verify(ids, hand, pred);
         require(greedy_keep(ids, pred) == accepted, "wrong acceptance");
-        decision = peer.seq;
-        if (!continuation && (b.scenario == "cancel-first" || (b.scenario == "cancel" && t == 8))) {
+        peer.decision = peer.seq;
+        if (!continuation && (b.scenario == "cancel-first" || b.scenario == "bad-checkpoint" ||
+                              (b.scenario == "cancel" && t == 8))) {
+            if (b.scenario == "bad-checkpoint") b.saved.gdn.at(0) ^= 1;
             b.cancel();
-            keep = 0;
+            peer.keep = 0;
             barrier(Op::Cancel);
             return false;
         }
-        keep = log.record(decision, std::span(pred).first(accepted), continuation ? -1 : int32_t(eos),
-                          continuation ? 1 : limit - offset);
+        peer.keep = log.record(peer.decision, std::span(pred).first(accepted), continuation ? -1 : int32_t(eos),
+                               continuation ? 1 : limit - offset);
         Result got(0, 1, 1, false);
         got.logits.resize(p.vocab);
-        for (uint32_t i = 0; i < keep; ++i) {
+        for (uint32_t i = 0; i < peer.keep; ++i) {
             const auto& serial = ref.at(offset + i);
             require(b.window.copy_logits(i, got.logits), "missing logits");
             check(same(serial.logits, got.logits, "logits", b.err), b.err);
             require(serial.greedy == pred[i], "wrong greedy ID");
         }
-        b.commit(ids, keep, got);
+        b.commit(ids, peer.keep, &got);
         const auto& serial = ref.at(log.output().size() - 1);
         auto split = std::find_if(serial.state.begin(), serial.state.end(), [&](const Tensor& x) {return x.layer >= p.cut;});
         for (auto it = serial.state.begin(); it != split; ++it) observe(b.head_state, *it);
@@ -424,7 +488,7 @@ void coordinator(Stage& b, const Plan& p, Channel& ch, Session session, const Hi
     for (auto [t, accepted] : {std::pair{1,1}, {3,1}, {8,6}, {2,2}}) {
         if (!step(t, accepted, false)) break;
     }
-    if (decision) barrier(Op::Drain);
+    if (peer.decision) barrier(Op::Drain);
     b.stop_pos = b.history.size();
     if (log.output().size() < ref.size()) {
         barrier(Op::Resume);
@@ -435,12 +499,85 @@ void coordinator(Stage& b, const Plan& p, Channel& ch, Session session, const Hi
     require(greedy == log.output(), "missing client output");
     b.report(p, ch, peer.replays, greedy, state_count, &log);
 }
+
+void generate(Peer& peer, const service::Request& request, const History& eos) {
+    auto& tail = peer.tail;
+    auto& channel = peer.channel;
+    DecisionLog log;
+    bool stop = false;
+    auto publish = [&](uint64_t seq) {
+        log.confirm(seq);
+        log.publish([&](size_t index, int32_t id) {
+            std::printf("T %d %llu %zu\n", id, (unsigned long long) channel.epoch, index);
+            if (std::fflush(stdout)) return false;
+            stop = service::stop(service::line(std::cin, 64), channel.epoch, index);
+            return true;
+        });
+    };
+    peer.start(request.prompt);
+    Tokens ids{int32_t(request.prompt.back())}, pred(1);
+    const char* finish = "length";
+    for (;;) {
+        auto hand = peer.verify(ids);
+        if (peer.decision) publish(peer.decision);
+        peer.decision = peer.seq;
+        if (stop) {
+            peer.keep = 0;
+            peer.barrier(Op::Cancel);
+            finish = "cancel";
+            break;
+        }
+        tail.verify(ids, hand, pred);
+        require(pred.front() >= 0 && uint32_t(pred.front()) < peer.plan.vocab, "invalid greedy prediction");
+        peer.keep = log.record(peer.decision, pred, -1, request.limit - log.output().size());
+        tail.commit(ids, peer.keep);
+        ids.front() = pred.front();
+        const bool ended = std::find(eos.begin(), eos.end(), pred.front()) != eos.end();
+        if (ended || log.output().size() == request.limit) {
+            const auto last = peer.decision;
+            peer.barrier(Op::Drain);
+            publish(last);
+            if (ended) finish = "stop";
+            break;
+        }
+    }
+    require(log.output().size() == log.cursor() && tail.history.size() == peer.plan.prefill + log.cursor(),
+            "unconfirmed service output");
+    peer.close();
+    tail.done(peer.plan, channel, peer.replays, finish, log.cursor());
+}
+
+void serve(Stage& stage, Plan& plan, Channel& channel, Session session, const History& eos, bool head) {
+    require(core::Verifier::nan_guard_on(), "service requires the non-finite logits guard");
+    if (!head) {
+        std::printf("READY %u ack\n", plan.context);
+        std::fflush(stdout);
+    }
+    for (;;) {
+        if (head) {
+            if (!worker(stage, plan, channel)) return;
+        } else {
+            const auto command = service::line(std::cin, 32 + 12 * plan.context);
+            if (command == "QUIT") {
+                channel.send({{session, channel.epoch, 1, 0, 0, Op::Quit}, {}});
+                return;
+            }
+            const auto request = service::parse(command, plan.context, plan.vocab);
+            plan.prefill = uint32_t(request.prompt.size() - 1);
+            Peer peer{stage, plan, channel, session};
+            generate(peer, request, eos);
+        }
+        stage.reset();
+        channel.next_epoch();
+    }
+}
 }  // namespace
 
 void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, int64_t chunk,
-              const std::string& hex, uint16_t port, const std::string& scenario) {
-    require(scenario.empty() || scenario == "reconnect" || scenario == "limit" || scenario == "eos-first" ||
-            scenario == "eos-window" || scenario == "cancel-first" || scenario == "cancel", "unknown recovery scenario");
+              const std::string& hex, uint16_t port, const std::string& scenario, const History& eos) {
+    require(scenario.empty() || scenario == "bad-checkpoint" || scenario == "reconnect" || scenario == "limit" ||
+            scenario == "eos-first" || scenario == "eos-window" || scenario == "cancel-first" || scenario == "cancel",
+            "unknown recovery scenario");
     Session session{};
     for (size_t i = 0; i < session.size(); ++i) {
         const char* at = hex.data() + i * 2;
@@ -448,21 +585,24 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
         if (parsed.ec != std::errc{} || parsed.ptr != at + 2) throw std::invalid_argument("invalid session ID");
     }
     const auto& g = core::kCompiledGeometry;
-    const auto n = uint32_t(prompt.size() - 1);
-    if (prompt.size() + Plan::width + 1 > (size_t) base.max_context || session == Session{})
+    const bool serving = !eos.empty();
+    const auto n = serving ? 0u : uint32_t(prompt.size() - 1);
+    if ((!serving && prompt.size() + Plan::width + 1 > (size_t) base.max_context) || session == Session{})
         throw std::invalid_argument("invalid context or empty session");
     Plan p{0, uint32_t(cut), uint32_t(base.max_context), uint32_t(chunk), n, uint32_t(g.n_vocab),
-           uint32_t(g.hc_dim() * 4), uint32_t(core::Verifier::handoff_floats(g) * 4), !scenario.empty()};
+           uint32_t(g.hc_dim() * 4), uint32_t(core::Verifier::handoff_floats(g) * 4), serving || !scenario.empty(), serving};
     require(uint64_t(p.chunk) * p.residual <= p.cap, "chunk exceeds frame cap");
     Result rows(port ? n : 0, chunk, g.hc_dim(), true);
     std::vector<Result> ref;
-    if (port) ref = serial_reference(base, cut, prompt, chunk, &rows);
+    if (port && !serving) ref = serial_reference(base, cut, prompt, chunk, &rows);
     // The listener holds no GPU allocations while the peer computes its reference.
     Channel ch(port, p, session);
     Stage stage;
     stage.scenario = scenario;
+    stage.serving = serving;
     p.model = stage.open(base, cut, !port);
-    if (port) coordinator(stage, p, ch, session, prompt, rows, ref);
+    if (serving) serve(stage, p, ch, session, eos, !port);
+    else if (port) coordinator(stage, p, ch, session, prompt, rows, ref);
     else worker(stage, p, ch);
 }
 }  // namespace strata::program::parity

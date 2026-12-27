@@ -41,14 +41,15 @@ static std::string json_escape(const std::string& s) {
 
 static void usage() {
     std::fprintf(stderr, "usage: segment_open_probe --pack DIR --native-dense-gguf FILE --layers LB:LE "
-                         "[--native-head-gguf FILE] [--ple-gguf FILE] [--device N] [--context N] [--handoff-rows N] [--cycles N] [--fail-first]\n");
+                         "[--native-head-gguf FILE] [--ple-gguf FILE] [--device N] [--context N] [--handoff-rows N] "
+                         "[--cycles N] [--fail-first | --fail-session-first]\n");
 }
 
 int main(int argc, char** argv) {
     strata::program::SegmentOptions o;
     bool have_layers = false;
     int cycles = 1;
-    bool fail_first = false;
+    bool fail_first = false, fail_session = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* {
@@ -64,6 +65,7 @@ int main(int argc, char** argv) {
         else if (a == "--handoff-rows") o.handoff_rows = std::atoll(next());
         else if (a == "--cycles") cycles = std::atoi(next());
         else if (a == "--fail-first") fail_first = true;
+        else if (a == "--fail-session-first") fail_session = true;
         else if (a == "--layers") {
             const char* v = next();
             char* endp = nullptr;
@@ -75,18 +77,22 @@ int main(int argc, char** argv) {
         } else if (a == "--help" || a == "-h") { usage(); return 0; }
         else { std::fprintf(stderr, "segment_open_probe: unknown argument %s\n", a.c_str()); return 2; }
     }
-    if (o.pack.empty() || o.native_dense_gguf.empty() || !have_layers) { usage(); return 2; }
+    if (o.pack.empty() || o.native_dense_gguf.empty() || !have_layers || (fail_session && fail_first) || cycles < 1) {
+        usage(); return 2;
+    }
 
     strata::program::LayerSegment seg;
     std::string err;
-    if (fail_first) {   // an open that fails after loading the embedding must leave nothing behind
+    if (fail_first || fail_session) {
         strata::program::SegmentOptions bad = o;
-        bad.ple_gguf = "missing-table.gguf";
+        if (fail_session) bad.session_budget_bytes = 0;
+        else bad.ple_gguf = "missing-table.gguf";
         std::string ferr;
         const bool ok = seg.open(bad, ferr);
         std::printf("{\"event\":\"fail_first\",\"ok\":%s,\"error\":\"%s\",\"working_set_bytes\":%llu}\n",
                     ok ? "true" : "false", json_escape(ferr).c_str(), probe_working_set());
-        if (ok) { seg.close(); return 1; }
+        if (ok || seg.is_open() || seg.handoff().valid() || seg.stats().session_bytes ||
+            (fail_session && !ferr.ends_with("does not fit the session budget"))) return 1;
     }
     for (int cycle = 1; cycle <= cycles; ++cycle) {
     err.clear();

@@ -233,6 +233,7 @@ struct SegmentOptions {
     int64_t max_context = 4096;
     int64_t handoff_rows = 8;         // windows up to T=8 (the first version's limit)
     std::string ple_gguf;              // the PLE table (head ranges only; required when layer_begin == 0)
+    uint64_t session_budget_bytes = UINT64_MAX;
 };
 
 /// One layer range, alone: open() loads its weights and carves its session; close() releases everything.
@@ -244,6 +245,7 @@ public:
     LayerSegment& operator=(const LayerSegment&) = delete;
 
     bool open(const SegmentOptions& o, std::string& err);
+    bool reset_session(std::string& err);
     void close();
     bool is_open() const;
     const SegmentStats& stats() const;

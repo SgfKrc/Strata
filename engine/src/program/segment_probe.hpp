@@ -17,6 +17,6 @@ std::vector<Result> serial_reference(const SegmentOptions& base, int64_t cut, co
                                      int64_t chunk, Result* prefill = nullptr);
 void check_windows(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt);
 void loopback(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt, int64_t chunk,
-              const std::string& session, uint16_t port, const std::string& scenario);
+              const std::string& session, uint16_t port, const std::string& scenario, const std::vector<int64_t>& eos);
 
 }  // namespace strata::program::parity

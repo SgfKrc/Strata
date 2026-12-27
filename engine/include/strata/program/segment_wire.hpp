@@ -18,12 +18,15 @@ namespace strata::program::wire {
 using Bytes = std::vector<uint8_t>;
 using Header = std::array<uint8_t, 80>;
 using Session = std::array<uint8_t, 16>;
-enum class Op : uint16_t { Hello = 1, Ready, Prefill, Hidden, Verify, Result, Drain, Ack, Status, State, Cancel, Close, Resume };
+enum class Op : uint16_t {
+    Hello = 1, Ready, Prefill, Hidden, Verify, Result, Drain, Ack, Status, State, Cancel, Close, Resume, Quit, Closed
+};
 enum class Format : uint32_t { Control, Ids, Residual, Native };
 struct Plan {
     uint64_t model;
     uint32_t cut, context, chunk, prefill, vocab, residual, native;  // row sizes in bytes
     bool recovery = false;
+    bool service = false;
     static constexpr uint32_t cap = 16u << 20;
     static constexpr uint32_t width = kernels::kVerifyNarrowT;
     size_t decision_bytes() const { return recovery ? 24 : 16; }
@@ -79,7 +82,7 @@ inline Bytes hello(const Plan& p) {
     put(b, 0, p.model);
     put(b, 8, p.cut); put(b, 12, p.context); put(b, 16, p.chunk); put(b, 20, p.prefill);
     put(b, 24, p.vocab); put(b, 28, p.residual); put(b, 32, p.native);
-    put(b, 36, p.width); put(b, 40, p.cap); put(b, 44, p.recovery ? 2u : 1u);
+    put(b, 36, p.service ? 1u : p.width); put(b, 40, p.cap); put(b, 44, p.service ? 3u : p.recovery ? 2u : 1u);
     return b;
 }
 struct Shape { Format format; uint64_t bytes; };
@@ -94,15 +97,21 @@ inline Shape shape(const Plan& p, const Label& h) {
         require(n && n <= p.chunk && n * p.residual <= p.cap, "invalid prefill length");
         return h.op == Op::Prefill ? Shape{Format::Ids, n * 4} : Shape{Format::Residual, n * p.residual};
     case Op::Verify: case Op::Result:
-        require(n && n <= p.width && p.decision_bytes() + n * p.native <= p.cap, "invalid window length");
+        require(n && n <= (p.service ? 1u : p.width) && p.decision_bytes() + n * p.native <= p.cap, "invalid window length");
         return h.op == Op::Verify ? Shape{Format::Ids, p.decision_bytes() + n * 4}
                                   : Shape{Format::Native, p.decision_bytes() + n * p.native};
     case Op::Drain: case Op::Ack:
         require(!n, "drain carries no rows");
         return {Format::Control, h.op == Op::Drain ? 24u : p.decision_bytes()};
     case Op::Status: case Op::State: case Op::Cancel: case Op::Close: case Op::Resume:
-        require(p.recovery && !n, "invalid session control");
+        require(p.recovery && !n && !(p.service && h.op == Op::Resume), "invalid session control");
         return {Format::Control, h.op == Op::Status || h.op == Op::State ? 48u : h.op == Op::Cancel ? 24u : 8u};
+    case Op::Quit:
+        require(p.service && h.seq == 1 && !h.pos && !n, "invalid service shutdown");
+        return {Format::Control, 0};
+    case Op::Closed:
+        require(p.service && !n, "invalid service close");
+        return {Format::Control, 8};
     }
     throw std::runtime_error("unsupported operation");
 }
@@ -156,6 +165,15 @@ inline void validate(const Plan& p, const Frame& f, uint32_t crc) {
         if (s.format == Format::Ids) require(word < p.vocab, "invalid token");
         else require((word & 0x7f800000u) != 0x7f800000u, "non-finite activation");
     }
+}
+
+inline void admit(Plan& plan, const Frame& frame, uint32_t crc) {
+    require(plan.service && (frame.label.op == Op::Hello || frame.label.op == Op::Status), "expected service handshake");
+    auto candidate = plan;
+    candidate.prefill = get<uint32_t>(frame.data, 20);
+    require(candidate.prefill < plan.context, "prompt leaves no first window");
+    validate(candidate, frame, crc);
+    plan = candidate;
 }
 
 // Validate the entire transition before applying even the preceding decision.
