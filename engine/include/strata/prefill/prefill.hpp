@@ -363,6 +363,7 @@ public:
         std::vector<std::pair<int32_t, size_t>> uploads;
     };
     std::function<void(LmLayer&&)> on_lm_layer;
+    void set_staged_observer(std::function<void(LmLayer&&)> observer);
     enum class LmPinFault { None, Tables, Rows };
     int64_t prepare_external_lm(int64_t rows, int64_t cap, std::string& why, LmPinFault fault = LmPinFault::None);
     bool agree_external_lm(int64_t rows, int64_t cut, int64_t chunk, int64_t cap, std::string& err);

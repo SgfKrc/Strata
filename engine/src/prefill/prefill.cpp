@@ -2008,6 +2008,7 @@ struct Prefill::Impl {
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
     uint64_t region_bytes = 0;
     PrefillStats* stats = nullptr;
+    std::function<void(LmLayer&&)> staged_observer;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     strata::kernels::KvHostPools stage;
     int32_t* ident_table = nullptr;
@@ -4487,6 +4488,10 @@ int64_t Prefill::plan_chunk(int64_t n) const {
     if (pipe <= 0.0 || hand_in_ != nullptr || stages < 2) return 0;
     return pipeline_chunk(n, impl_->T, stages, pipe > 1.0 ? pipe : 0.0);
 }
+void Prefill::set_staged_observer(std::function<void(LmLayer&&)> observer) {
+    impl_->staged_observer = std::move(observer);
+}
+
 void Prefill::force_chunk(int64_t chunk, bool single, bool planned) {
     force_chunk_ = chunk;
     force_single_ = single;
@@ -5781,6 +5786,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
         const strata::kernels::cpu::ExpertLayout& lay0 = strata::kernels::cpu::expert_layout();
         const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+        if (stream_all && m.staged_observer) { err = "prefill: staged observation cannot trace the stream-all walk"; return false; }
         // the CPU share: this chunk takes the pool if no other stage of a layer split has it now (released at the end
         // of the chunk, after the last layer's CPU thread is joined)
         struct PoolHold {
@@ -7870,6 +7876,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cudaStreamSynchronize(m.cs);
                         core::progress_at("reading the prompt (batched): layer", l, p0);
                         if (on_routes) on_routes(l, ids_h, T * K);   // 149-prefetch: the RAM policy's prompt seed
+                        std::optional<LmLayer> staged_trace;
+                        if (m.staged_observer) {
+                            auto& sample = staged_trace.emplace(LmLayer{l, p0, m.T, true, {}, {}, {}});
+                            sample.ids.assign(ids_h, ids_h + T * K);
+                            sample.weights.resize(T * K);
+                            if (cudaMemcpy(sample.weights.data(), m.w, sample.weights.size() * sizeof(float),
+                                           cudaMemcpyDeviceToHost) != cudaSuccess) {
+                                err = "prefill: staged route weights readback failed";
+                                return false;
+                            }
+                        }
                         if (cpu_maybe) {   // the rows buffer, once, at its largest (an expert takes at most MAXT tokens' rows)
                             const int64_t nt_cap = std::max<int64_t>(cpu_share_nt(), strata::kernels::cpu::MAXT);
                             const size_t cap = (strata::core::rdna23_active()
@@ -9246,26 +9263,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
                             if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
                             m.pp_tracker.note_stg_slot(sl);
+#if defined(STRATA_HAVE_Q4S)
+                            const size_t bytes = (size_t) lay.blob_bytes(l, e);
+#else
+                            const size_t bytes = (size_t) lay.blob_bytes(l);
+#endif
+                            cudaError_t uploaded;
                             if (pinned) {
                                 // DMA straight from the page-locked arena: the copy stream only waits for the slot
                                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-#if defined(STRATA_HAVE_Q4S)
-                                cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l, e), cudaMemcpyHostToDevice, m.copy);
-#else
-                                cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
-#endif
+                                uploaded = cudaMemcpyAsync(m.stage_dev[sl], b, bytes, cudaMemcpyHostToDevice, m.copy);
                                 ++stats_.experts_dma;
                             } else {
                                 // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
                                 const uint8_t* hb = m.stager->wait(job_of[j]);
                                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-#if defined(STRATA_HAVE_Q4S)
-                                cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l, e), cudaMemcpyHostToDevice, m.copy);
-#else
-                                cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
-#endif
+                                uploaded = cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                                 m.stager->issued_one(job_of[j], m.copy);
                             }
+                            if (uploaded != cudaSuccess) { err = cudaGetErrorString(uploaded); return false; }
+                            if (staged_trace) staged_trace->uploads.emplace_back(e, bytes);
                             if (need_ev.empty() || need_ev[j]) cudaEventRecord(m.copied[sl], m.copy);
                             m.stage_live[sl] = true;
                             stage_of[j] = sl;
@@ -9984,6 +10001,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             release_to(m.g->n_expert);
                             }
                         }
+                        if (staged_trace) m.staged_observer(std::move(*staged_trace));
                     }
                     pt.mark(kPfCombine, cs);
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)

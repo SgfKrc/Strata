@@ -18,6 +18,7 @@ struct Options {
     bool fast_snapshot_crc = false;
     bool reuse_checkpoint = false;
     bool snapshot_views = false;
+    bool measure_prefill = false;
     Fault fault = Fault::None;
 };
 

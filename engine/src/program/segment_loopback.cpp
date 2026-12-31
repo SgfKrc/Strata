@@ -55,7 +55,7 @@ struct SnapshotStats {
     core::SessionIdentityBuilder trace{0};
 };
 
-uint64_t route_digest(const LayerCheck::Trace& trace, int64_t begin, int64_t end, int64_t rows);
+uint64_t route_digest(std::span<const Prefill::LmLayer> trace, int64_t begin, int64_t end, int64_t rows);
 
 struct Stage {
     std::string err;
@@ -66,6 +66,9 @@ struct Stage {
     History history;
     LayerCheck* layer = nullptr;
     LayerCheck::Trace trace;
+    bool measure_prefill = false;
+    uint64_t prefill_bytes = 0, prefill_ns = 0;
+    std::vector<std::pair<size_t, uint64_t>> layer_flow;
     int64_t fit = 0, uploads = 0;
     uint64_t head_routes = 0, tail_routes = 0, hlen = 0;
     uint64_t boundary = 0;
@@ -92,6 +95,8 @@ struct Stage {
         state_checks = state_check_ns = client_ack_ns = 0;
         if (layer) {
             layer->size = fit = uploads = 0;
+            prefill_bytes = prefill_ns = 0;
+            layer_flow.clear();
             boundary = hlen = 0;
             head_routes = tail_routes = interrupted_pos = interrupted_rows = 0;
             trace.clear();
@@ -180,22 +185,26 @@ struct Stage {
         if (rows) observe_rows(p, *rows);
         check(prompt->init(segment.weights(), segment.geometry(), segment.session(), segment.experts(), nullptr,
                            nullptr, p.chunk, segment.stream(), err), err);
+        auto collect = [this](Prefill::LmLayer&& record) { trace.push_back(std::move(record)); };
         if (p.super) {
             require(layer && (p.service || layer->size == p.super), "missing layer plan");
             layer->size = p.super;
-            prompt->on_lm_layer = [&](auto&& record) { trace.push_back(std::move(record)); };
+            prompt->on_lm_layer = collect;
             fit = prompt->prepare_external_lm(p.prefill, segment.layer_begin() ? layer->tail_cap : layer->head_cap, err);
             check(fit >= p.super && prompt->agree_external_lm(p.prefill, p.cut, p.chunk, p.super, err), err);
+        } else if (measure_prefill) {
+            layer->size = p.chunk;
+            prompt->set_staged_observer(collect);
         }
+    }
+    void observe_boundary(std::span<const float> rows) {
+        boundary = history.empty() ? residual_checksum(rows) : residual_checksum(rows, boundary);
     }
     std::span<const float> chunk(const Plan& p, std::span<const int64_t> ids, std::span<const float> input = {}) {
         if (p.super) {
             std::span<const float> output;
             check(prompt->run_external_lm(ids, history.size(), input, output, err), err);
-            if (p.service) {
-                const auto rows = input.empty() ? output : input;
-                boundary = history.empty() ? residual_checksum(rows) : residual_checksum(rows, boundary);
-            }
+            if (p.service) observe_boundary(input.empty() ? output : input);
             history.insert(history.end(), ids.begin(), ids.end());
             const auto& stats = prompt->stats();
             require(!prompt->layer_major_mid() && stats.tokens == int64_t(history.size()) &&
@@ -209,6 +218,7 @@ struct Stage {
         if (!input.empty()) prompt->set_external_rows(input.data(), single);
         else prompt->force_chunk(p.chunk, single, false);
         check(prompt->run(ids.data(), ids.size(), history.size(), err), err);
+        if (measure_prefill && !input.empty()) observe_boundary(input);
         history.insert(history.end(), ids.begin(), ids.end());
         const auto& stats = prompt->stats();
         ++chunks;
@@ -232,10 +242,16 @@ struct Stage {
         const auto begin = segment.layer_begin(), end = segment.layer_end();
         uploads = prompt->stats().experts_streamed;
         check(layer->check(trace, begin && !plan.service, executed, uploads, err, begin, end), err);
-        prompt->release_external_lm();
+        if (plan.super) prompt->release_external_lm();
         if (!plan.recovery) return;
-        require(executed == plan.prefill && bool(reference) == (begin && !plan.service), "incomplete layer-major prompt");
+        require(executed == plan.prefill && bool(reference) == (begin && !plan.service), "incomplete prompt");
         (begin ? tail_routes : head_routes) = route_digest(trace, begin, end, executed);
+        if (measure_prefill) {
+            for (const auto& record : trace) {
+                for (const auto& upload : record.uploads) prefill_bytes += upload.second;
+                layer_flow.emplace_back(record.uploads.size(), route_digest({&record, 1}, begin, end, executed));
+            }
+        }
         trace.clear();
         if (plan.service) return;
         Result local(0, 1, 1, false);
@@ -272,7 +288,16 @@ struct Stage {
                     plan.super, plan.frame, (long long) fit, (long long) uploads, channel.fragments,
                     (unsigned long long) channel.payload, (unsigned long long) interrupted_pos,
                     (unsigned long long) interrupted_rows);
-        if (!plan.super) return;
+        if (measure_prefill) {
+            if (segment.layer_begin()) std::printf(",\"prefill_ns\":%llu", (unsigned long long) prefill_ns);
+            std::printf(",\"prefill_bytes\":%llu,\"layer_flow\":[", (unsigned long long) prefill_bytes);
+            for (size_t index = 0; index < layer_flow.size(); ++index) {
+                const auto [count, digest] = layer_flow[index];
+                std::printf("%s[%zu,\"%016llx\"]", index ? "," : "", count, (unsigned long long) digest);
+            }
+            std::printf("]");
+        }
+        if (!plan.super && !(measure_prefill && plan.prefill)) return;
         if (plan.service) {
             std::printf(",\"boundary\":%llu", (unsigned long long) boundary);
             if (segment.layer_begin()) std::printf(",\"hlen\":%llu", (unsigned long long) hlen);
@@ -293,7 +318,7 @@ struct Stage {
                     (unsigned long long) channel.sent, (unsigned long long) channel.received,
                     (unsigned long long) plan.model, (unsigned long long) prefix(history),
                     (unsigned long long) state_checks, (unsigned long long) state_check_ns);
-        if (plan.service_cap) layer_report(plan, channel);
+        if (plan.service_cap || measure_prefill) layer_report(plan, channel);
         if (finish) std::printf(",\"finish\":\"%s\",\"cursor\":%zu,\"client_ack_ns\":%llu",
                                 finish, cursor, (unsigned long long) client_ack_ns);
         else std::printf(",\"cancels\":%u,\"snapshots\":%u,\"snapshot_ns\":%llu,\"snapshot_read_ns\":%llu,"
@@ -354,6 +379,7 @@ bool worker(Stage& a, const Plan& p, Channel& ch, service::Fault fault = service
                 if (!hidden.empty() || pos != (int64_t) a.history.size() || pos + n != (int64_t) progress.pos)
                     return fail(e, "unexpected handoff");
                 hidden.resize(n * p.residual);
+                if (a.measure_prefill) a.observe_boundary({r, hidden.size() / sizeof(float)});
                 std::memcpy(hidden.data(), r, hidden.size());
                 return true;
             });
@@ -377,7 +403,7 @@ bool worker(Stage& a, const Plan& p, Channel& ch, service::Fault fault = service
             }
         }
         require(h.pos == a.history.size(), "head position mismatch");
-        if (p.super && h.op == Op::Drain && !keep) a.finish_layer(p);
+        if ((p.super || a.measure_prefill) && h.op == Op::Drain && !keep) a.finish_layer(p);
         Bytes out(p.decision_bytes());
         if (p.recovery) put(out, 16, p.service ? prefix(a.history) : a.head_state.digest());
         if (h.op == Op::Drain || h.op == Op::Cancel || h.op == Op::Resume) {
@@ -574,6 +600,7 @@ struct Peer {
         if (plan.prefill) {
             Result got(expected ? plan.prefill : 0, plan.chunk, plan.residual / 4, true);
             tail.init_prompt(plan, {}, expected ? &got : nullptr);
+            const bool observe = plan.service && (plan.super || tail.measure_prefill);
             for (uint32_t pos = 0; pos < plan.prefill; pos += plan.block()) {
                 const auto count = std::min(plan.block(), plan.prefill - pos);
                 Bytes data(count * 4);
@@ -581,12 +608,12 @@ struct Peer {
                 std::vector<float> rows(size_t(count) * plan.residual / sizeof(float));
                 auto hidden = call(Op::Prefill, count, std::move(data), rows);
                 if (!plan.super) std::memcpy(rows.data(), hidden.data(), hidden.size());
-                if (plan.service && plan.super) {
+                if (observe) {
                     got = Result(count, plan.chunk, plan.residual / 4, true);
                     tail.observe_rows(plan, got, pos);
                 }
                 tail.chunk(plan, {prompt.data() + pos, count}, rows);
-                if (plan.service && plan.super) {
+                if (observe) {
                     check(got.complete(tail.err) && same(rows, got.boundary.data, "boundary at " + std::to_string(pos),
                                                          tail.err, got.boundary.width), tail.err);
                     tail.hlen = pos ? residual_checksum(got.output.data, tail.hlen) : residual_checksum(got.output.data);
@@ -598,7 +625,7 @@ struct Peer {
                       same(expected->boundary.data, got.boundary.data, "boundary", tail.err, width) &&
                       same(expected->output.data, got.output.data, "output", tail.err, width), tail.err);
             }
-            if (plan.super) {
+            if (plan.super || tail.measure_prefill) {
                 tail.finish_layer(plan, expected);
                 if (expected) tail.hlen = residual_checksum(got.output.data);
             }
@@ -749,7 +776,7 @@ struct LayerTransfer {
     }
 };
 
-uint64_t route_digest(const LayerCheck::Trace& trace, int64_t begin, int64_t end, int64_t rows) {
+uint64_t route_digest(std::span<const Prefill::LmLayer> trace, int64_t begin, int64_t end, int64_t rows) {
     core::SessionIdentityBuilder digest(0);
     for (const auto& layer : trace) {
         if (layer.layer < begin || layer.layer >= end || layer.pos >= rows) continue;
@@ -850,7 +877,9 @@ void generate(Peer& peer, const service::Request& request, const History& eos) {
             return true;
         });
     };
+    const auto started = Clock::now();
     peer.start(request.prompt);
+    if (tail.measure_prefill) tail.prefill_ns = elapsed_ns(started);
     Tokens ids{int32_t(request.prompt.back())}, pred(1);
     const char* finish = "length";
     for (;;) {
@@ -1014,8 +1043,10 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
     if (port && !serving) ref = serial_reference(base, cut, prompt, chunk, &rows, layer);
     // The listener holds no GPU allocations while the peer computes its reference.
     Channel ch(port, p, session);
+    LayerCheck ordinary;
     Stage stage;
-    stage.layer = layer;
+    stage.measure_prefill = options.measure_prefill;
+    stage.layer = !layer && options.measure_prefill ? &ordinary : layer;
     stage.scenario = scenario;
     stage.serving = serving;
     if (!port) {
