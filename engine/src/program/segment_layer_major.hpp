@@ -87,11 +87,14 @@ struct LayerCheck {
     }
 
     bool check(Trace& trace, bool compare_reference, int64_t rows, int64_t streamed, std::string& err,
-               int64_t begin = 0, int64_t end = core::kCompiledGeometry.n_layers) {
+               int64_t begin = 0, int64_t end = core::kCompiledGeometry.n_layers,
+               std::span<const int32_t> residency = {}, int64_t resident = 0) {
         const auto& geometry = core::kCompiledGeometry;
         const auto& layout = kernels::cpu::expert_layout();
         const auto layers = end - begin;
         const auto slots = geometry.n_expert_used;
+        if (!residency.empty() && residency.size() != (size_t) (geometry.n_layers * geometry.n_expert))
+            return fail(err, "incomplete residency table");
         std::sort(trace.begin(), trace.end(), [](const auto& left, const auto& right) {
             return std::tie(left.pos, left.layer) < std::tie(right.pos, right.layer);
         });
@@ -107,6 +110,13 @@ struct LayerCheck {
                 !std::all_of(record.weights.begin(), record.weights.end(), [](float value) { return std::isfinite(value); }))
                 return fail(err, label + ": invalid routing");
             std::set<int32_t> missing(record.ids.begin(), record.ids.end());
+            if (!residency.empty()) {
+                if (*missing.begin() < 0 || *missing.rbegin() >= geometry.n_expert)
+                    return fail(err, label + ": invalid expert ID");
+                resident -= (int64_t) std::erase_if(missing, [&](int32_t expert) {
+                    return residency[layer * geometry.n_expert + expert] >= 0;
+                });
+            }
             for (auto [expert, bytes] : record.uploads) {
                 if (expert < 0 || expert >= geometry.n_expert || !missing.erase(expert) || !bytes ||
                     bytes != layout.blob_bytes(layer)) return fail(err, label + ": unexpected expert upload");
@@ -120,6 +130,7 @@ struct LayerCheck {
             }
         }
         if (streamed) return fail(err, "expert stream count mismatch");
+        if (resident) return fail(err, "resident expert count mismatch");
         if (!compare_reference && layers == geometry.n_layers) reference = std::move(trace);
         return true;
     }

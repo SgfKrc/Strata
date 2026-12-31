@@ -31,6 +31,10 @@ using parity::Path;
 namespace service = strata::program::service;
 using service::number;
 
+using parity::CacheStats;
+using parity::Ranking;
+using parity::StaticExperts;
+
 struct Options {
     SegmentOptions base;
     int64_t cut = -1, chunk = 512;
@@ -41,6 +45,11 @@ struct Options {
     bool serve = false;
     service::Options service;
     parity::LayerCheck layer;
+    int64_t slots = 0;
+    Ranking ranked;
+    parity::LayerCheck staged;
+    CacheStats baseline, head, tail;
+    uint64_t control_ns = 0, cached_ns = 0;
     parity::FragmentOptions fragments;
     std::string session, scenario;
     int port = -1;
@@ -49,8 +58,10 @@ struct Options {
 void usage() {
     std::fprintf(stderr, "usage: segment_prefill_probe --pack DIR --native-dense-gguf FILE --ple-gguf FILE "
                          "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N] "
-                         "[--check [--super N [--tail-super N] [--allow-fallback] [--fail-tail-pin tables|rows]] "
-                         "| --windows | --loopback PORT --session HEX32 [--recover SCENARIO | "
+                         "[--check [--expert-slots N --expert-profile PATH | "
+                         "--super N [--tail-super N] [--allow-fallback] [--fail-tail-pin tables|rows]] "
+                         "| --windows [--expert-slots N --expert-profile PATH] "
+                         "| --loopback PORT --session HEX32 [--recover SCENARIO | "
                          "--super N [--tail-super N] [--frame-bytes N] [--fragment-fault duplicate|missing|cancel|retry "
                          "| --recover clean|reconnect|cancel-first|cancel] | "
                          "--serve [--super N [--tail-super N] [--frame-bytes N]] [--eos-ids IDS] "
@@ -61,6 +72,7 @@ void usage() {
 
 Options parse(int argc, char** argv) {
     Options o;
+    std::string profile;
     int64_t n = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string_view key = argv[i];
@@ -82,7 +94,13 @@ Options parse(int argc, char** argv) {
         else if (key == "--ple-gguf") o.base.ple_gguf = value;
         else if (key == "--device") o.base.device = number<int>(value);
         else if (key == "--chunk") o.chunk = number<int64_t>(value);
-        else if (key == "--super" || key == "--tail-super") {
+        else if (key == "--expert-slots") {
+            o.slots = number<int64_t>(value);
+            if (!o.slots) throw std::invalid_argument("expected positive slots per segment");
+        } else if (key == "--expert-profile") {
+            profile = value;
+            if (profile.empty()) throw std::invalid_argument("empty expert profile");
+        } else if (key == "--super" || key == "--tail-super") {
             auto& cap = key == "--super" ? o.layer.head_cap : o.layer.tail_cap;
             cap = number<int64_t>(value);
             if (!cap) throw std::invalid_argument("empty super-chunk");
@@ -146,6 +164,25 @@ Options parse(int argc, char** argv) {
     std::string err;
     if (o.cut && !strata::program::plan_ranges(core::kCompiledGeometry.n_layers, {o.cut}, plan, err))
         throw std::invalid_argument(err);
+    if (o.slots || !profile.empty()) {
+        const auto& geometry = core::kCompiledGeometry;
+        if ((!o.check && !o.windows) || o.layer.head_cap || profile.empty() || !o.slots ||
+            o.slots > std::min(o.cut, geometry.n_layers - o.cut) * geometry.n_expert)
+            throw std::invalid_argument("static cache requires ordinary --check or --windows, a profile and slots that fit both ranges");
+        int64_t requested;
+        Ranking ranked;
+        if (!core::read_expert_profile(profile, geometry.n_layers, geometry.n_expert, ranked, requested, err))
+            throw std::invalid_argument(err);
+        int64_t remaining[] = {o.slots, o.slots};
+        for (const auto& pair : ranked) {
+            auto& left = remaining[pair.first >= o.cut];
+            if (!left) continue;
+            o.ranked.push_back(pair);
+            --left;
+        }
+        if (remaining[0] || remaining[1]) throw std::invalid_argument("not enough ranked experts in segment");
+        o.staged.size = o.chunk;
+    }
     if (network && !o.fragments.frame) o.fragments.frame = strata::program::wire::Plan::cap;
     if (o.serve) {
         if (o.chunk < 1) throw std::invalid_argument("empty service chunk");
@@ -174,6 +211,58 @@ Options parse(int argc, char** argv) {
 
 }  // namespace
 namespace strata::program::parity {
+
+void CacheStats::report(const char* role) const {
+    std::printf(",\"%s\":{\"slots\":%lld,\"fills\":%lld,\"fill_bytes\":%llu,\"fill_ns\":%llu,"
+                "\"hits\":%lld,\"misses\":%lld,\"stream_bytes\":%llu,\"staging_ms\":%.6f,\"uploads\":[",
+                role, (long long) slots, (long long) fills, (unsigned long long) fill_bytes,
+                (unsigned long long) fill_ns, (long long) hits, (long long) misses,
+                (unsigned long long) stream_bytes, staging_ms);
+    for (size_t index = 0; index < uploads.size(); ++index)
+        std::printf("%s%lld", index ? "," : "", (long long) uploads[index]);
+    std::printf("]}");
+}
+
+bool StaticExperts::fill(LayerSegment& seg, const Ranking& ranked, int64_t slots, CacheStats& stats, std::string& err) {
+    const auto& geometry = seg.geometry();
+    const auto& layout = strata::kernels::cpu::expert_layout();
+#if defined(STRATA_HAVE_Q4S)
+    if (layout.sk) return fail(err, "static check requires layer-sized experts");
+#endif
+    const strata::program::SegmentRange range{seg.layer_begin(), seg.layer_end()};
+    std::vector<int64_t> sizes;
+    residency.assign(geometry.n_layers * geometry.n_expert, core::kNotResident);
+    for (const auto& pair : ranked) {
+        if (!range.contains(pair.first)) continue;
+        selected.push_back(pair);
+        sizes.push_back((int64_t) layout.blob_bytes(pair.first));
+    }
+    if ((int64_t) selected.size() != slots) return fail(err, "wrong number of ranked experts in segment");
+    if (!cache.open_sized(sizes, geometry.n_layers, geometry.n_expert, err)) return false;
+    const auto start = parity::Clock::now();
+    for (auto [layer, expert] : selected) {
+        const auto slot = cache.admit(layer, expert);
+        if (slot != cache.fills()) return fail(err, "duplicate or refused expert slot");
+        if (!cache.fill_slot_blocking(slot, seg.experts()->blob(layer, expert), err, sizes[slot])) return false;
+        residency[layer * geometry.n_expert + expert] = slot;
+        stats.fill_bytes += sizes[slot];
+    }
+    stats.fill_ns = parity::elapsed_ns(start);
+    stats.slots = cache.slots();
+    stats.fills = cache.fills();
+    return (cache.resident() == slots && stats.fills == slots) || fail(err, "incomplete static cache");
+}
+
+bool StaticExperts::verify(LayerSegment& seg, std::string& err) {
+    for (auto [layer, expert] : selected) {
+        const auto slot = residency[layer * seg.geometry().n_expert + expert];
+        const auto* blob = seg.experts()->blob(layer, expert);
+        if (!blob || cache.slot_of(layer, expert) != slot) return fail(err, "invalid static expert mapping");
+        if (!cache.verify_slot(slot, blob, err, strata::kernels::cpu::expert_layout().blob_bytes(layer))) return false;
+    }
+    return true;
+}
+
 // Keep the original --dump checksum (including its historical offset basis).
 uint64_t residual_checksum(std::span<const float> data, uint64_t hash) {
     for (auto byte : std::as_bytes(data)) hash = (hash ^ (uint8_t) byte) * 1099511628211ull;
@@ -294,7 +383,7 @@ bool check_close(LayerSegment& drop, LayerSegment& keep, std::string& err) {
     return true;
 }
 
-bool run(Options& o, Path path, Result& out, std::string& err) {
+bool run(Options& o, Path path, Result& out, std::string& err, bool control = false) {
     const int64_t n = (int64_t) o.ids.size();
     const bool split = path != Path::Whole;
     LayerSegment head, tail;
@@ -312,6 +401,13 @@ bool run(Options& o, Path path, Result& out, std::string& err) {
         auto& layer = o.layer;
         parity::LayerCheck::Trace trace, tail_trace;
         std::vector<std::vector<int32_t>> routes;
+        std::optional<StaticExperts> head_cache, tail_cache;
+        const bool cached = o.slots && split && !control;
+        if (cached) {
+            o.head = o.tail = {};
+            if (!head_cache.emplace().fill(head, o.ranked, o.slots, o.head, err) ||
+                !tail_cache.emplace().fill(tail, o.ranked, o.slots, o.tail, err)) return false;
+        }
         Prefill first, second;
         auto& last = split ? second : first;
         first.set_stage(0, head.layer_end(), path == Path::Native ? &second : nullptr);
@@ -323,10 +419,15 @@ bool run(Options& o, Path path, Result& out, std::string& err) {
             return second.run(o.ids.data() + pos, count, pos, e);
         };
         if (path == Path::External) first.set_external_handoff(ordinary);
-        auto init = [&](Prefill& p, LayerSegment& s) {
-            return p.init(s.weights(), s.geometry(), s.session(), s.experts(), nullptr, nullptr, o.chunk, s.stream(), err);
+        auto init = [&](Prefill& p, LayerSegment& s, const std::optional<StaticExperts>& local) {
+            return p.init(s.weights(), s.geometry(), s.session(), s.experts(), local ? &local->cache : nullptr,
+                          local ? local->residency.data() : nullptr, o.chunk, s.stream(), err);
         };
-        if (!init(first, head) || (split && !init(second, tail))) return false;
+        if (!init(first, head, head_cache) || (split && !init(second, tail, tail_cache))) return false;
+        if (o.slots) {
+            first.set_staged_observer([&](auto&& item) { trace.push_back(std::move(item)); });
+            if (split) second.set_staged_observer([&](auto&& item) { tail_trace.push_back(std::move(item)); });
+        }
         if (layer.head_cap && path == Path::External) {
             first.set_external_handoff([](const float*, int64_t, int64_t, std::string& e) {
                 return fail(e, "unexpected ordinary handoff during the external layer walk");
@@ -358,6 +459,8 @@ bool run(Options& o, Path path, Result& out, std::string& err) {
         }
         // Only the external path re-enters the head at nonzero positions. Keep the
         // original single/multi-chunk property identical across all three paths.
+        const bool timed = o.slots && path == Path::External;
+        const auto start = timed ? parity::Clock::now() : parity::Clock::time_point{};
         if (layer.size && path == Path::External) {
             if (!layer.walk(first, second, head, tail, o.ids, out, err)) return false;
         } else {
@@ -371,12 +474,34 @@ bool run(Options& o, Path path, Result& out, std::string& err) {
             }
         }
         if (cudaDeviceSynchronize() != cudaSuccess) return fail(err, "prefill sync failed");
+        if (timed) (control ? o.control_ns : o.cached_ns) = parity::elapsed_ns(start);
         auto actual = [&](const Prefill& p) {
             const auto& s = p.stats();
             return s.chunk_major_rows == (layer.size ? 0 : n) && s.tokens == n && s.chunks == (n + o.chunk - 1) / o.chunk &&
-                   !s.experts_cpu && !s.experts_resident && (!layer.size || !s.experts_dma);
+                   !s.experts_cpu && (cached || !s.experts_resident) && (!layer.size || !s.experts_dma);
         };
         if (!actual(first) || !actual(last)) return fail(err, "unexpected prefill mode, rows or expert placement");
+        if (o.slots) {
+            auto check = [&](LayerSegment& seg, Prefill& prompt, parity::LayerCheck::Trace& records,
+                             std::optional<StaticExperts>& local, CacheStats& stats) {
+                const auto& measured = prompt.stats();
+                const auto map = local ? std::span<const int32_t>(local->residency) : std::span<const int32_t>();
+                if (!o.staged.check(records, split, n, measured.experts_streamed, err, seg.layer_begin(),
+                                    seg.layer_end(), map, measured.experts_resident)) return false;
+                if (control) return true;
+                stats.hits = measured.experts_resident;
+                stats.misses = measured.experts_streamed;
+                stats.staging_ms = measured.ms_experts_host;
+                stats.uploads.resize(seg.layer_end() - seg.layer_begin());
+                for (const auto& record : split ? records : o.staged.reference) {
+                    stats.uploads[record.layer - seg.layer_begin()] += record.uploads.size();
+                    for (const auto& upload : record.uploads) stats.stream_bytes += upload.second;
+                }
+                return !local || local->verify(seg, err);
+            };
+            if (!check(head, first, trace, head_cache, split ? o.head : o.baseline) ||
+                (split && !check(tail, second, tail_trace, tail_cache, o.tail))) return false;
+        }
         if (layer.size) {
             trace.insert(trace.end(), std::make_move_iterator(tail_trace.begin()), std::make_move_iterator(tail_trace.end()));
             const auto streamed = first.stats().experts_streamed + (split ? second.stats().experts_streamed : 0);
@@ -409,7 +534,7 @@ bool run(Options& o, Path path, Result& out, std::string& err) {
     return true;
 }
 
-void fixed_settings(const parity::LayerCheck& layer) {
+void fixed_settings(const parity::LayerCheck& layer, bool cache_windows) {
     auto set = [](const char* key, const char* value) {
 #if defined(_WIN32)
         const int rc = _putenv_s(key, value);
@@ -421,6 +546,10 @@ void fixed_settings(const parity::LayerCheck& layer) {
     for (auto key : {"STRATA_PREFILL_CPU_SHARE", "STRATA_PF_R16", "STRATA_CKPT_ASYNC", "STRATA_ROPE_TABLE", "STRATA_KVA"})
         set(key, "0");
     set("STRATA_PREFILL_LAYER_MAJOR", layer.head_cap ? "1" : "0");
+    if (cache_windows) {
+        for (auto key : {"STRATA_VERIFY_ALL_RESIDENT", "STRATA_VERIFY_LAYER_AR", "STRATA_VERIFY_DEVICE_PLAN",
+                         "STRATA_VERIFY_DEVICE_HITS", "STRATA_ROUTE_TAIL_SKIP"}) set(key, "0");
+    }
     if (layer.head_cap) {
         set("STRATA_PREFILL_LM_TOKENS", std::to_string(std::min(layer.head_cap, layer.tail_cap)).c_str());
         set("STRATA_PREFILL_LM_EVEN", "1");
@@ -432,22 +561,23 @@ void fixed_settings(const parity::LayerCheck& layer) {
 
 int main(int argc, char** argv) try {
     auto o = parse(argc, argv);
-    fixed_settings(o.layer);
+    fixed_settings(o.layer, o.windows && o.slots);
     if (o.port >= 0 && (o.serve || !o.layer.head_cap || !o.scenario.empty())) {
         parity::loopback(o.base, o.cut, o.ids, o.chunk, o.session, (uint16_t) o.port, o.scenario, o.service,
                          o.layer.head_cap ? &o.layer : nullptr, o.fragments.frame);
         return 0;
     }
     if (o.windows) {
-        parity::check_windows(o.base, o.cut, o.ids);
+        parity::check_windows(o.base, o.cut, o.ids, o.ranked, o.slots);
         return 0;
     }
     const auto& g = core::kCompiledGeometry;
     const int64_t n = (int64_t) o.ids.size();
-    const auto execute = [&](Path path, const Result* ref = nullptr) {
+    const auto execute = [&](Path path, const Result* ref = nullptr, bool control = false) {
         Result result(n, o.chunk, g.hc_dim(), o.check);
         std::string err;
-        if (!run(o, path, result, err) || (ref && !parity::compare(*ref, result, err))) {
+        if (!run(o, path, result, err, control) || (ref && !parity::compare(*ref, result, err))) {
+            if (control) throw std::runtime_error("uncached external: " + err);
             const char* name = path == Path::Whole ? "whole" : path == Path::Native ? "native" : "external";
             throw std::runtime_error(std::string(name) + ": " + err);
         }
@@ -470,6 +600,7 @@ int main(int argc, char** argv) try {
     auto result = execute(!o.layer.head_cap && (o.check || !o.cut) ? Path::Whole : Path::External);
     if (o.check) {
         execute(Path::Native, &result);
+        if (o.slots) execute(Path::External, &result, true);
         execute(o.layer.head_cap ? Path::Whole : Path::External, &result);
     }
     const auto& data = result.output.data;
@@ -487,6 +618,13 @@ int main(int argc, char** argv) try {
     if (o.check) std::printf(",\"boundary_rows\":%lld,\"state_tensors\":%zu,\"vocab\":%zu,\"greedy\":%lld",
                              (long long) result.boundary.next, result.state.size(), result.logits.size(), (long long) result.greedy);
     if (o.layer.head_cap) o.layer.report();
+    if (o.slots) {
+        std::printf(",\"control_ns\":%llu,\"cached_ns\":%llu", (unsigned long long) o.control_ns,
+                    (unsigned long long) o.cached_ns);
+        o.baseline.report("uncached");
+        o.head.report("head");
+        o.tail.report("tail");
+    }
     std::puts("}");
     return 0;
 } catch (const std::invalid_argument& e) {

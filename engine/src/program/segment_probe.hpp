@@ -4,6 +4,7 @@
 #include "segment_parity.hpp"
 #include "segment_service.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/expert_cache.hpp"
 #include "strata/program/segment.hpp"
 #include "strata/program/segment_wire.hpp"
 #include <chrono>
@@ -12,6 +13,26 @@
 namespace strata::program::parity {
 
 enum class Path { Whole, Native, External };
+
+using Ranking = std::vector<std::pair<int32_t, int32_t>>;
+
+struct CacheStats {
+    int64_t slots = 0, fills = 0, hits = 0, misses = 0;
+    uint64_t fill_bytes = 0, fill_ns = 0, stream_bytes = 0;
+    double staging_ms = 0;
+    std::vector<int64_t> uploads;
+
+    void report(const char* role) const;
+};
+
+struct StaticExperts {
+    core::ExpertCache cache;
+    std::vector<int32_t> residency;
+    Ranking selected;
+
+    bool fill(LayerSegment& seg, const Ranking& ranked, int64_t slots, CacheStats& stats, std::string& err);
+    bool verify(LayerSegment& seg, std::string& err);
+};
 
 using Clock = std::chrono::steady_clock;
 
@@ -76,7 +97,8 @@ void layer_loopback(const SegmentOptions& base, int64_t cut, const std::vector<i
 wire::Session session_id(const std::string& hex);
 std::vector<Result> serial_reference(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt,
                                      int64_t chunk, Result* prefill = nullptr, LayerCheck* layer = nullptr);
-void check_windows(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt);
+void check_windows(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt,
+                   const Ranking& ranked, int64_t slots);
 void loopback(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt, int64_t chunk,
               const std::string& session, uint16_t port, const std::string& scenario, const service::Options& options,
               LayerCheck* layer, uint32_t frame);

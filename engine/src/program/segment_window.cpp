@@ -1,6 +1,7 @@
-// No resident experts. Use the serving pool's window-invariant native arithmetic.
+// CPU misses use the serving pool's window-invariant native arithmetic.
 #include "strata/program/segment_window.hpp"
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/expert_cache.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
 #include "../backends/cuda/runtime.hpp"
@@ -23,7 +24,7 @@ SegmentWindow::SegmentWindow() = default;
 SegmentWindow::~SegmentWindow() = default;
 
 bool SegmentWindow::init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int64_t pos, std::string& err,
-                         const HandoffBuffer* native_input) {
+                         const HandoffBuffer* native_input, const core::ExpertCache* cache) {
     if (table_ || !seg.is_open() || !seg.experts() || pos < 0 || pos >= seg.session().max_cells ||
         (native_input && (!seg.layer_begin() || !native_input->valid() || native_input->rows() < seg.handoff().rows() ||
                           native_input->floats_per_row() != seg.handoff().floats_per_row()))) {
@@ -53,13 +54,33 @@ bool SegmentWindow::init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int6
     }
     ver_.bind_providers(*providers_);
 #endif
-    residency_.assign(g.n_layers * g.n_expert, -1);
-    table_ = std::make_unique<core::DeviceArena>(residency_.size() * sizeof(int32_t), device);
-    if (cudaMemset(table_->base(), 0xff, table_->capacity()) != cudaSuccess) {
-        err = "window: cannot initialize empty expert map";
+    core::VerifyHits hits;
+    residency_.assign(g.n_layers * g.n_expert, core::kNotResident);
+    if (cache) {
+        int64_t mapped = 0;
+        for (auto layer = seg.layer_begin(); layer < seg.layer_end(); ++layer) {
+            for (int64_t expert = 0; expert < g.n_expert; ++expert) {
+                const auto slot = cache->slot_of(layer, expert);
+                if (slot < 0) continue;
+                residency_[layer * g.n_expert + expert] = slot;
+                ++mapped;
+            }
+        }
+        if (!cache->valid() || !mapped || mapped != cache->slots() || mapped != cache->fills()) {
+            err = "window: expected a fully populated static cache for this segment";
+            return false;
+        }
+        hits.cache_base = cache->device_slot(0);
+        hits.slot_off = cache->slot_offsets();
+        hits.n_slots = cache->slots();
+    }
+    const auto bytes = residency_.size() * sizeof(int32_t);
+    table_ = std::make_unique<core::DeviceArena>(bytes, device);
+    if ((cache ? cudaMemcpy(table_->base(), residency_.data(), bytes, cudaMemcpyHostToDevice)
+               : cudaMemset(table_->base(), 0xff, bytes)) != cudaSuccess) {
+        err = "window: cannot initialize expert map";
         return false;
     }
-    core::VerifyHits hits;
     hits.d_res = static_cast<const int32_t*>(table_->base());
     hits.h_res = residency_.data();
     hits.blob = kernels::cpu::expert_layout().max_blob;
@@ -72,6 +93,9 @@ bool SegmentWindow::init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int6
     dispatch_.src = seg.experts();
     dispatch_.n_expert = g.n_expert;
     dispatch_.host_res = hits.h_res;
+    dispatch_.cache_base = hits.cache_base;
+    dispatch_.cache_slot_off = hits.slot_off;
+    dispatch_.cache_blob = hits.blob;
     dispatch_.plan = ver_.plan_sink();
     const int capacity = std::max(2, (int) seg.handoff().rows());  // init requires at least two scratch rows
     if (!ver_.init(seg.weights(), g, seg.session(), hits, seg.output_head(), capacity, err)) return false;
