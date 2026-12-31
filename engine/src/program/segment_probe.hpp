@@ -5,6 +5,7 @@
 #include "segment_service.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/program/segment.hpp"
+#include "strata/program/segment_wire.hpp"
 #include <chrono>
 #include <functional>
 
@@ -62,10 +63,22 @@ bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, st
              SnapshotCapture* snapshot = nullptr);
 using RowObserver = std::function<bool(const float*, int64_t, int64_t, std::string&)>;
 RowObserver record(Rows& rows);
+bool project(LayerSegment& last, Result& out, std::string& err);
+uint64_t residual_checksum(const std::vector<float>& data);
+struct LayerCheck;
+struct FragmentOptions {
+    uint32_t frame = 0;
+    std::string fault;
+};
+void layer_loopback(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt, int64_t chunk,
+                    wire::Session session, uint16_t port, const FragmentOptions& options, LayerCheck& layer,
+                    const Result* reference);
+wire::Session session_id(const std::string& hex);
 std::vector<Result> serial_reference(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt,
-                                     int64_t chunk, Result* prefill = nullptr);
+                                     int64_t chunk, Result* prefill = nullptr, LayerCheck* layer = nullptr);
 void check_windows(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt);
 void loopback(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt, int64_t chunk,
-              const std::string& session, uint16_t port, const std::string& scenario, const service::Options& options);
+              const std::string& session, uint16_t port, const std::string& scenario, const service::Options& options,
+              LayerCheck* layer, uint32_t frame);
 
 }  // namespace strata::program::parity

@@ -1,6 +1,7 @@
 // The loopback probes and the single-sequence service share one transport and executor.
 #include "segment_tcp.hpp"
 #include "segment_probe.hpp"
+#include "segment_layer_major.hpp"
 #include "segment_crc.hpp"
 #include "strata/artifact/gguf_split.hpp"
 #include "strata/core/expert_source.hpp"
@@ -18,8 +19,8 @@ using Tokens = std::vector<int32_t>;
 using History = std::vector<int64_t>;
 using prefill::Prefill;
 
-uint64_t prefix(const History& history) {
-    return core::session_hash64(history.data(), history.size() * sizeof(int64_t), 0);
+uint64_t prefix(std::span<const int64_t> history) {
+    return core::session_hash64(history.data(), history.size_bytes(), 0);
 }
 void check(bool ok, const std::string& err) {
     if (!ok) throw std::runtime_error(err);
@@ -54,6 +55,8 @@ struct SnapshotStats {
     core::SessionIdentityBuilder trace{0};
 };
 
+uint64_t route_digest(const LayerCheck::Trace& trace, int64_t begin, int64_t end, int64_t rows);
+
 struct Stage {
     std::string err;
     LayerSegment segment;
@@ -61,6 +64,11 @@ struct Stage {
     SegmentWindow window;
     std::unique_ptr<Prefill> prompt;
     History history;
+    LayerCheck* layer = nullptr;
+    LayerCheck::Trace trace;
+    int64_t fit = 0, uploads = 0;
+    uint64_t head_routes = 0, tail_routes = 0, hlen = 0;
+    uint64_t interrupted_pos = 0, interrupted_rows = 0;
     core::SessionIdentityBuilder head_state{0};
     core::ConversationCheckpoint saved;
     uint64_t base_state = 0;
@@ -164,10 +172,28 @@ struct Stage {
         }
         check(prompt->init(segment.weights(), segment.geometry(), segment.session(), segment.experts(), nullptr,
                            nullptr, p.chunk, segment.stream(), err), err);
+        if (p.super) {
+            require(layer && layer->size == p.super, "missing layer plan");
+            prompt->on_lm_layer = [&](auto&& record) { trace.push_back(std::move(record)); };
+            fit = prompt->prepare_external_lm(p.prefill, segment.layer_begin() ? layer->tail_cap : layer->head_cap, err);
+            check(fit >= p.super && prompt->agree_external_lm(p.prefill, p.cut, p.chunk, p.super, err), err);
+        }
     }
-    void chunk(const Plan& p, std::span<const int64_t> ids, const float* input = nullptr) {
+    std::span<const float> chunk(const Plan& p, std::span<const int64_t> ids, std::span<const float> input = {}) {
+        if (p.super) {
+            std::span<const float> output;
+            check(prompt->run_external_lm(ids, history.size(), input, output, err), err);
+            history.insert(history.end(), ids.begin(), ids.end());
+            const auto& stats = prompt->stats();
+            require(!prompt->layer_major_mid() && stats.tokens == int64_t(history.size()) &&
+                    stats.chunks == (stats.tokens + p.chunk - 1) / p.chunk && !stats.chunk_major_rows &&
+                    !stats.experts_cpu && !stats.experts_resident && !stats.experts_dma &&
+                    output.size_bytes() == (input.empty() ? ids.size() * p.residual : 0), "invalid layer-major execution");
+            ++chunks;
+            return output;
+        }
         const bool single = p.prefill <= p.chunk;
-        if (input) prompt->set_external_rows(input, single);
+        if (!input.empty()) prompt->set_external_rows(input.data(), single);
         else prompt->force_chunk(p.chunk, single, false);
         check(prompt->run(ids.data(), ids.size(), history.size(), err), err);
         history.insert(history.end(), ids.begin(), ids.end());
@@ -175,6 +201,42 @@ struct Stage {
         ++chunks;
         require(stats.chunk_major_rows == (int64_t) history.size() && stats.chunks == chunks &&
                 !stats.experts_cpu && !stats.experts_resident, "unexpected prefill path");
+        return {};
+    }
+    Bytes head_block(const Plan& plan, const Frame& request, Bytes& hidden) {
+        require(request.label.pos == history.size(), "head block position mismatch");
+        History ids(request.label.rows);
+        for (size_t row = 0; row < ids.size(); ++row) ids[row] = get<int32_t>(request.data, row * 4);
+        const auto output = chunk(plan, ids);
+        if (plan.super) {
+            hidden.resize(output.size_bytes());
+            std::memcpy(hidden.data(), output.data(), hidden.size());
+        }
+        return std::exchange(hidden, {});
+    }
+    void finish_layer(const Plan& plan, Result* reference = nullptr) {
+        const auto executed = int64_t(history.size());
+        const auto begin = segment.layer_begin(), end = segment.layer_end();
+        uploads = prompt->stats().experts_streamed;
+        check(layer->check(trace, begin ? Path::Whole : Path::External, executed, uploads, err, begin, end), err);
+        prompt->release_external_lm();
+        if (!plan.recovery) return;
+        require(executed == plan.prefill && bool(reference) == bool(begin), "incomplete layer-major prompt");
+        Result local(0, 1, 1, false);
+        check(capture(segment, history, local, err), err);
+        if (reference) {
+            const auto split = std::find_if(reference->state.begin(), reference->state.end(),
+                                            [&](const Tensor& tensor) { return tensor.layer >= begin; });
+            for (auto it = reference->state.begin(); it != split; ++it) observe(head_state, *it);
+            check(compare_state({split, reference->state.end()}, local.state, err), err);
+            head_routes = route_digest(layer->reference, 0, begin, executed);
+            tail_routes = route_digest(trace, begin, end, executed);
+        } else {
+            for (const auto& tensor : local.state) observe(head_state, tensor);
+            head_routes = route_digest(trace, begin, end, executed);
+        }
+        head_state.u64("prompt-routes", head_routes);
+        trace.clear();
     }
     void begin_windows() {
         prompt.reset();
@@ -226,6 +288,15 @@ struct Stage {
                     p.cut, p.prefill + 1, p.chunk, chunks, commits, history.size(), replays,
                     (unsigned long long) ch.sent, (unsigned long long) ch.received, (unsigned long long) p.model,
                     (unsigned long long) head_state.digest(), (unsigned long long) prefix(history));
+        if (p.super) {
+            std::printf(",\"super\":%u,\"frame\":%u,\"fit\":%lld,\"uploads\":%lld,\"head_routes\":\"%016llx\","
+                        "\"fragments\":%u,\"payload\":%llu,\"interrupted_pos\":%llu,\"interrupted_rows\":%llu",
+                        p.super, p.frame, (long long) fit, (long long) uploads, (unsigned long long) head_routes,
+                        ch.fragments, (unsigned long long) ch.payload, (unsigned long long) interrupted_pos,
+                        (unsigned long long) interrupted_rows);
+            if (log) std::printf(",\"tail_routes\":\"%016llx\",\"hlen\":%llu", (unsigned long long) tail_routes,
+                                 (unsigned long long) hlen);
+        }
         if (p.recovery) {
             std::printf(",\"scenario\":\"%s\",\"reconnects\":%u,\"cancels\":%u,\"stop_pos\":%zu",
                         scenario.c_str(), ch.reconnects, cancels, stop_pos.value());
@@ -266,10 +337,7 @@ bool worker(Stage& a, const Plan& p, Channel& ch, service::Fault fault = service
             return f.data;
         }
         if (h.op == Op::Prefill) {
-            History ids(h.rows);
-            for (size_t i = 0; i < ids.size(); ++i) ids[i] = get<int32_t>(f.data, i * 4);
-            a.chunk(p, ids);
-            return std::exchange(hidden, {});
+            return a.head_block(p, f, hidden);
         }
         if (keep) {
             if (h.op == Op::Drain || p.recovery) {
@@ -285,6 +353,7 @@ bool worker(Stage& a, const Plan& p, Channel& ch, service::Fault fault = service
             }
         }
         require(h.pos == a.history.size(), "head position mismatch");
+        if (p.super && h.op == Op::Drain && !keep) a.finish_layer(p);
         Bytes out(p.decision_bytes());
         if (p.recovery) put(out, 16, p.service ? prefix(a.history) : a.head_state.digest());
         if (h.op == Op::Drain || h.op == Op::Cancel || h.op == Op::Resume) {
@@ -339,23 +408,35 @@ bool worker(Stage& a, const Plan& p, Channel& ch, service::Fault fault = service
                 stalled = true;
                 continue;
             }
-            bool drop = false;
+            bool drop = false, interrupt_block = false;
             const auto& reply = cache.handle(std::move(request), [&](const Frame& frame) {
                 auto out = execute(frame);
                 if (p.recovery) {
-                    status = progress.status(p, frame, prefix(a.history));
+                    require(progress.executed() == a.history.size(), "wrong executed position");
+                    status = progress.status(p, frame, prefix(std::span(a.history).first(progress.pos)));
                     if (p.defer_checks) state.reset();
                     else state = a.digest();
                     if (progress.finished && !a.stop_pos) a.stop_pos = progress.pos;
-                    drop = !p.service && (h.op == Op::Cancel || (a.scenario == "reconnect" &&
-                           ((h.op == Op::Prefill && !h.pos) || (h.op == Op::Verify && h.rows == 8) || progress.finished)));
+                    if (a.scenario == "reconnect") {
+                        interrupt_block = p.super && h.op == Op::Prefill && h.pos == p.split_position();
+                        drop = (!p.super && h.op == Op::Prefill && !h.pos) || (h.op == Op::Verify && h.rows == 8) ||
+                               (p.super && ((h.op == Op::Drain && !progress.finished) || (h.op == Op::Verify && h.rows == 1))) ||
+                               progress.finished;
+                    } else drop = !p.service && h.op == Op::Cancel;
                     if (fault == service::Fault::Retry)
                         drop = (h.op == Op::Prefill && !h.pos) || (h.op == Op::Verify && !a.commits) || progress.finished;
                 }
                 return out;
             });
             if (drop) throw Disconnect("injected response loss");
-            ch.send(reply);
+            if (p.super && h.op == Op::Prefill) {
+                ch.send_block(reply, interrupt_block ? "retry" : "");
+                if (interrupt_block) {
+                    a.interrupted_pos = progress.pos;
+                    a.interrupted_rows = p.frame / p.residual;
+                    throw Disconnect("injected partial HIDDEN loss");
+                }
+            } else ch.send(reply);
         } catch (const Disconnect&) {
             if (!state) state = a.digest();
             ch.connect();
@@ -383,7 +464,7 @@ struct Peer {
     uint64_t decision = 0;
     uint32_t keep = 0;
 
-    Bytes call(Op op, uint32_t rows, Bytes data) {
+    Bytes call(Op op, uint32_t rows, Bytes data, std::span<float> block = {}) {
         const Frame request{{session, channel.epoch, ++seq, tail.history.size(), rows, op}, std::move(data)};
         const auto answer = response(request.label);
         Frame reply;
@@ -404,10 +485,11 @@ struct Peer {
         if (op == Op::Prefill)
             for (uint32_t row = 0; row < rows; ++row) next.push_back(get<int32_t>(request.data, row * 4));
         progress.advance(plan, request);
-        require(progress.pos == next.size(), "coordinator history disagrees with decision");
-        auto after = progress.status(plan, request, prefix(next));
+        require(progress.executed() == next.size(), "coordinator history disagrees with decision");
+        auto after = progress.status(plan, request, prefix(std::span(next).first(progress.pos)));
         bool reconnect = false;
         for (;;) {
+            Fragments parts{answer};
             try {
                 if (reconnect) {
                     channel.connect();
@@ -421,6 +503,12 @@ struct Peer {
                 channel.send(request);
                 if (!reconnect && tail.scenario == "reconnect" && op == Op::Verify && rows == 3)
                     channel.timeout(250);
+                if (plan.super && op == Op::Prefill) {
+                    require(!block.empty(), "missing layer-major receive buffer");
+                    while (!parts.complete()) channel.receive_part(parts, reply, block);
+                    status = std::move(after);
+                    return {};
+                }
                 channel.receive(reply, &answer);
                 if (answer.op == Op::Ack || answer.op == Op::Result) {
                     const auto expected = plan.service ? prefix(tail.history) : tail.head_state.digest();
@@ -429,6 +517,13 @@ struct Peer {
                 status = std::move(after);
                 return std::move(reply.data);
             } catch (const Disconnect& failure) {
+                if (parts.received) {
+                    require(!parts.complete() && tail.history.size() == progress.pos && tail.prompt &&
+                            tail.prompt->stats().tokens == int64_t(progress.pos), "tail consumed a partial block");
+                    tail.interrupted_pos = progress.pos;
+                    tail.interrupted_rows = parts.received;
+                    std::fill(block.begin(), block.end(), std::numeric_limits<float>::quiet_NaN());
+                }
                 if (failure.timeout) ++tail.timeouts;
                 if (!local) local = tail.digest();
                 reconnect = true;
@@ -451,20 +546,24 @@ struct Peer {
         if (plan.prefill) {
             Result got(expected ? plan.prefill : 0, plan.chunk, plan.residual / 4, true);
             tail.init_prompt(plan, {}, expected ? &got : nullptr);
-            for (uint32_t pos = 0; pos < plan.prefill; pos += plan.chunk) {
-                const auto count = std::min(plan.chunk, plan.prefill - pos);
+            for (uint32_t pos = 0; pos < plan.prefill; pos += plan.block()) {
+                const auto count = std::min(plan.block(), plan.prefill - pos);
                 Bytes data(count * 4);
                 for (uint32_t row = 0; row < count; ++row) put<int32_t>(data, row * 4, int32_t(prompt[pos + row]));
-                auto hidden = call(Op::Prefill, count, std::move(data));
-                std::vector<float> rows(hidden.size() / sizeof(float));
-                std::memcpy(rows.data(), hidden.data(), hidden.size());
-                tail.chunk(plan, {prompt.data() + pos, count}, rows.data());
+                std::vector<float> rows(size_t(count) * plan.residual / sizeof(float));
+                auto hidden = call(Op::Prefill, count, std::move(data), rows);
+                if (!plan.super) std::memcpy(rows.data(), hidden.data(), hidden.size());
+                tail.chunk(plan, {prompt.data() + pos, count}, rows);
             }
             if (expected) {
                 const auto width = expected->output.width;
                 check(got.complete(tail.err) && expected->complete(tail.err) &&
                       same(expected->boundary.data, got.boundary.data, "boundary", tail.err, width) &&
                       same(expected->output.data, got.output.data, "output", tail.err, width), tail.err);
+            }
+            if (plan.super) {
+                tail.finish_layer(plan, expected);
+                tail.hlen = residual_checksum(got.output.data);
             }
             barrier(Op::Drain);
         }
@@ -501,6 +600,129 @@ struct Peer {
         }
     }
 };
+
+struct LayerTransfer {
+    Stage& stage;
+    const Plan& plan;
+    Channel& channel;
+    const std::string& fault;
+    unsigned replays = 0;
+    uint64_t confirmed = 0;
+
+    void head() {
+        Progress progress;
+        Exchange cache;
+        Frame request;
+        while (channel.receive(request, nullptr, progress.finished)) {
+            bool inject = false;
+            const auto& reply = cache.handle(std::move(request), [&](const Frame& frame) -> Bytes {
+                const auto& label = frame.label;
+                progress.advance(plan, frame);
+                if (label.op == Op::Hello) return frame.data;
+                if (label.op == Op::Prefill) {
+                    Bytes data;
+                    inject = !fault.empty() && fault != "cancel" && label.pos == plan.super;
+                    return stage.head_block(plan, frame, data);
+                }
+                confirmed = progress.pos;
+                require(progress.finished && confirmed <= stage.history.size(), "unfinished block exchange");
+                const auto hash = prefix(std::span(stage.history).first(confirmed));
+                require(hash == get<uint64_t>(frame.data, 16), "wrong layer-major prefix");
+                Bytes ack(plan.decision_bytes());
+                put(ack, 0, confirmed); put(ack, 8, hash);
+                return ack;
+            });
+            if (reply.label.op == Op::Hidden) channel.send_block(reply, inject ? fault.c_str() : "");
+            else channel.send(reply);
+        }
+        replays = cache.replays;
+    }
+
+    void cancel(Fragments& parts, bool drain) {
+        auto label = parts.block;
+        label.op = Op::Cancel;
+        label.rows = 0;
+        ++label.seq;
+        const auto hash = prefix(stage.history);
+        Frame request{label, Bytes(24)};
+        put(request.data, 0, parts.block.seq);
+        put(request.data, 16, hash);
+        const auto expected = response(label);
+        channel.send(request);
+        Frame reply;
+        if (drain) while (!parts.complete()) channel.receive_part(parts, reply);
+        channel.receive(reply, &expected);
+        require(get<uint64_t>(reply.data, 0) == confirmed && get<uint64_t>(reply.data, 8) == hash,
+                "unconfirmed layer cancellation");
+    }
+
+    bool receive_block(const Frame& request, std::vector<float>& rows, bool repeat, bool inject) {
+        Fragments parts{response(request.label)};
+        Frame part;
+        channel.send(request);
+        while (!parts.complete()) {
+            try {
+                channel.receive_part(parts, part, rows, repeat);
+            } catch (const FragmentGap&) {
+                if (!inject || (fault != "duplicate" && fault != "missing")) throw;
+                cancel(parts, false);
+                return false;
+            }
+            if (inject && (fault == "retry" || fault == "cancel")) {
+                require(!parts.complete(), "fault needs a partial block");
+                if (fault == "cancel") cancel(parts, true);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void tail(Session session, std::span<const int64_t> prompt, Result& got) {
+        Peer peer{stage, plan, channel, session};
+        peer.call(Op::Hello, 0, hello(plan));
+        while (confirmed < prompt.size()) {
+            const auto tokens = prompt.subspan(confirmed, std::min<size_t>(plan.super, prompt.size() - confirmed));
+            Frame request{{session, channel.epoch, ++peer.seq, confirmed, uint32_t(tokens.size()), Op::Prefill},
+                          Bytes(tokens.size() * 4)};
+            for (size_t row = 0; row < tokens.size(); ++row) put<int32_t>(request.data, row * 4, int32_t(tokens[row]));
+            const bool inject = !fault.empty() && confirmed == plan.super;
+            std::vector<float> rows(tokens.size() * plan.residual / sizeof(float));
+            const bool complete = receive_block(request, rows, false, inject);
+            require(complete != inject, "unexpected fragment completion");
+            if (!complete) {
+                require(stage.history.size() == confirmed && stage.prompt->stats().tokens == int64_t(confirmed) &&
+                        got.boundary.next == int64_t(confirmed) && got.output.next == int64_t(confirmed),
+                        "tail advanced before reassembly");
+                if (fault != "retry") {
+                    replays = peer.replays;
+                    return;
+                }
+                std::fill(rows.begin(), rows.end(), std::numeric_limits<float>::quiet_NaN());
+                require(receive_block(request, rows, false, false), "incomplete restarted response");
+                ++peer.replays;
+            }
+            require(receive_block(request, rows, true, false), "incomplete cached response");
+            ++peer.replays;
+            stage.chunk(plan, tokens, rows);
+            confirmed += tokens.size();
+            require(got.boundary.next == int64_t(confirmed) && got.output.next == int64_t(confirmed), "missing tail rows");
+        }
+        peer.barrier(Op::Drain);
+        replays = peer.replays;
+    }
+};
+
+uint64_t route_digest(const LayerCheck::Trace& trace, int64_t begin, int64_t end, int64_t rows) {
+    core::SessionIdentityBuilder digest(0);
+    for (const auto& layer : trace) {
+        if (layer.layer < begin || layer.layer >= end || layer.pos >= rows) continue;
+        digest.i64("pos", layer.pos);
+        digest.i64("layer", layer.layer);
+        digest.bytes("ids", layer.ids.data(), layer.ids.size() * sizeof(int32_t));
+        digest.bytes("weights", layer.weights.data(), layer.weights.size() * sizeof(float));
+    }
+    return digest.digest();
+}
 
 void coordinator(Stage& b, const Plan& p, Channel& ch, Session session, const History& prompt,
                  Result& expected, std::vector<Result>& ref) {
@@ -650,32 +872,112 @@ void serve(Stage& stage, Plan& plan, Channel& channel, Session session, const se
 }
 }  // namespace
 
-void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, int64_t chunk,
-              const std::string& hex, uint16_t port, const std::string& scenario, const service::Options& options) {
-    require(scenario.empty() || scenario == "bad-checkpoint" || scenario == "reconnect" || scenario == "limit" ||
-            scenario == "eos-first" || scenario == "eos-window" || scenario == "cancel-first" || scenario == "cancel",
-            "unknown recovery scenario");
+Session session_id(const std::string& hex) {
     Session session{};
+    if (hex.size() != session.size() * 2) throw std::invalid_argument("invalid session length");
     for (size_t i = 0; i < session.size(); ++i) {
         const char* at = hex.data() + i * 2;
         auto parsed = std::from_chars(at, at + 2, session[i], 16);
         if (parsed.ec != std::errc{} || parsed.ptr != at + 2) throw std::invalid_argument("invalid session ID");
     }
+    if (session == Session{}) throw std::invalid_argument("empty session");
+    return session;
+}
+
+void layer_loopback(const SegmentOptions& base, int64_t cut, const History& prompt, int64_t chunk,
+                    Session session, uint16_t port, const FragmentOptions& options, LayerCheck& layer,
+                    const Result* reference) {
+    const auto& geometry = core::kCompiledGeometry;
+    Plan plan{0, uint32_t(cut), uint32_t(base.max_context), uint32_t(chunk), uint32_t(prompt.size()),
+              uint32_t(geometry.n_vocab), uint32_t(geometry.hc_dim() * 4), 0};
+    plan.super = uint32_t(layer.size);
+    plan.frame = options.frame;
+    Channel channel(port, plan, session);
+    Result got(port ? plan.prefill : 0, chunk, geometry.hc_dim(), true);
+    Stage stage;
+    stage.layer = &layer;
+    plan.model = stage.open(base, cut, !port);
+    if (port) stage.init_prompt(plan, {}, &got);
+    else stage.init_prompt(plan, [](const float*, int64_t, int64_t, std::string& err) {
+        return fail(err, "unexpected ordinary handoff");
+    });
+    LayerTransfer transfer{stage, plan, channel, options.fault};
+    if (port) transfer.tail(session, prompt, got);
+    else transfer.head();
+    const auto executed = int64_t(stage.history.size());
+    const auto begin = stage.segment.layer_begin(), end = stage.segment.layer_end();
+    stage.finish_layer(plan);
+    const auto& trace = stage.trace;
+    const auto confirmed = transfer.confirmed;
+    const bool complete = confirmed == prompt.size();
+    const auto head_rows = complete ? plan.prefill : std::min(plan.prefill, 2 * plan.super);
+    require(executed == int64_t(port ? confirmed : head_rows) && complete == (options.fault.empty() || options.fault == "retry"),
+            "wrong terminal block position");
+    if (port && !complete) {
+        const auto bytes = confirmed * plan.residual;
+        require(!std::memcmp(reference->boundary.data.data(), got.boundary.data.data(), bytes) &&
+                !std::memcmp(reference->output.data.data(), got.output.data.data(), bytes), "cancelled prefix mismatch");
+    }
+    if (complete) {
+        check(capture(stage.segment, stage.history, got, stage.err), stage.err);
+        if (port) {
+            const auto split = std::find_if(reference->state.begin(), reference->state.end(),
+                                            [&](const Tensor& tensor) { return tensor.layer >= cut; });
+            for (auto it = reference->state.begin(); it != split; ++it) observe(stage.head_state, *it);
+            check(got.complete(stage.err) && same(reference->boundary.data, got.boundary.data, "boundary", stage.err, got.boundary.width) &&
+                  same(reference->output.data, got.output.data, "output", stage.err, got.output.width) &&
+                  compare_state({split, reference->state.end()}, got.state, stage.err) && project(stage.segment, got, stage.err) &&
+                  same(reference->logits, got.logits, "logits", stage.err), stage.err);
+            require(got.greedy == reference->greedy, "wrong layer-major prediction");
+        } else for (const auto& tensor : got.state) observe(stage.head_state, tensor);
+    }
+    const auto head_routes = port ? route_digest(layer.reference, 0, cut, head_rows) : route_digest(trace, begin, end, executed);
+    std::printf("{\"event\":\"fragments\",\"ok\":true,\"role\":\"%s\",\"cut\":%u,\"n\":%u,\"chunk\":%u,\"super\":%u,\"frame\":%u,"
+                "\"fault\":\"%s\",\"fit\":%lld,\"executed\":%lld,\"confirmed\":%llu,\"blocks\":%u,\"uploads\":%lld,\"replays\":%u,"
+                "\"fragments\":%u,\"payload\":%llu,\"bytes_tx\":%llu,\"bytes_rx\":%llu,\"model\":\"%016llx\",\"prefix\":\"%016llx\","
+                "\"head_routes\":\"%016llx\"", port ? "tail" : "head", plan.cut, plan.prefill, plan.chunk, plan.super, plan.frame,
+                options.fault.c_str(), (long long) stage.fit, (long long) executed, (unsigned long long) confirmed, stage.chunks,
+                (long long) stage.uploads, transfer.replays, channel.fragments, (unsigned long long) channel.payload,
+                (unsigned long long) channel.sent, (unsigned long long) channel.received, (unsigned long long) plan.model,
+                (unsigned long long) prefix(std::span(stage.history).first(confirmed)), (unsigned long long) head_routes);
+    if (port) std::printf(",\"tail_routes\":\"%016llx\"", (unsigned long long) route_digest(trace, begin, end, executed));
+    if (complete) {
+        std::printf(",\"head_state\":\"%016llx\"", (unsigned long long) stage.head_state.digest());
+        if (port) std::printf(",\"hlen\":%llu,\"greedy\":%lld,\"state_tensors\":%zu,\"vocab\":%zu",
+                              (unsigned long long) residual_checksum(got.output.data), (long long) got.greedy,
+                              reference->state.size(), got.logits.size());
+    }
+    std::puts("}");
+}
+
+void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, int64_t chunk,
+              const std::string& hex, uint16_t port, const std::string& scenario, const service::Options& options,
+              LayerCheck* layer, uint32_t frame) {
+    require(scenario.empty() || (layer && scenario == "clean") || scenario == "bad-checkpoint" ||
+            scenario == "reconnect" || scenario == "limit" ||
+            scenario == "eos-first" || scenario == "eos-window" || scenario == "cancel-first" || scenario == "cancel",
+            "unknown recovery scenario");
+    const auto session = session_id(hex);
     const auto& g = core::kCompiledGeometry;
     const bool serving = !options.eos.empty();
     const auto n = serving ? 0u : uint32_t(prompt.size() - 1);
-    if ((!serving && prompt.size() + Plan::width + 1 > (size_t) base.max_context) || session == Session{})
-        throw std::invalid_argument("invalid context or empty session");
+    if (!serving && prompt.size() + Plan::width + 1 > (size_t) base.max_context)
+        throw std::invalid_argument("invalid context");
     Plan p{0, uint32_t(cut), uint32_t(base.max_context), uint32_t(chunk), n, uint32_t(g.n_vocab),
            uint32_t(g.hc_dim() * 4), uint32_t(core::Verifier::handoff_floats(g) * 4), serving || !scenario.empty(),
            serving, options.defer_checks};
-    require(uint64_t(p.chunk) * p.residual <= p.cap, "chunk exceeds frame cap");
+    if (layer) {
+        p.super = uint32_t(layer->size);
+        p.frame = frame;
+        (void) hello(p);
+    } else require(uint64_t(p.chunk) * p.residual <= p.cap, "chunk exceeds frame cap");
     Result rows(port ? n : 0, chunk, g.hc_dim(), true);
     std::vector<Result> ref;
-    if (port && !serving) ref = serial_reference(base, cut, prompt, chunk, &rows);
+    if (port && !serving) ref = serial_reference(base, cut, prompt, chunk, &rows, layer);
     // The listener holds no GPU allocations while the peer computes its reference.
     Channel ch(port, p, session);
     Stage stage;
+    stage.layer = layer;
     stage.scenario = scenario;
     stage.serving = serving;
     if (!port) {

@@ -254,6 +254,114 @@ static void check_wire() {
     rejects([&] { broken.handle(start, [](const Frame&) -> Bytes { throw std::runtime_error("GPU"); }); }, "GPU failure");
     rejects([&] { broken.handle(start, execute); }, "no retry on failed GPU");
 
+    auto layers = plan;
+    layers.prefill = 9;
+    layers.residual = 32;
+    layers.super = 8;
+    layers.frame = 97;
+    Frame offer{start.label, hello(layers)};
+    expect(offer.data.size() == 52 && get<uint32_t>(offer.data, 44) == 5 && get<uint32_t>(offer.data, 48) == 8,
+           "layer-major capability and fixed layout");
+    rejects([&] { decode(plan, encode(layers, offer), id, 9); }, "ordinary worker cannot accept fragments");
+    rejects([&] { validate(layers, start, crc32c(start.data)); }, "no silent downgrade");
+    for (size_t field : {16, 20, 40, 44, 48}) {
+        auto other = offer;
+        other.data[field] ^= 1;
+        rejects([&] { validate(layers, other, crc32c(other.data)); }, "wrong split or frame plan");
+    }
+    auto incompatible = layers;
+    incompatible.recovery = true;
+    rejects([&] { hello(incompatible); }, "frame too small for a verification window");
+    incompatible = layers;
+    incompatible.super = 7;
+    rejects([&] { hello(incompatible); }, "misaligned super-chunk");
+    incompatible.super = 28;
+    rejects([&] { hello(incompatible); }, "IDs exceed one frame");
+    incompatible = layers;
+    incompatible.residual = 100;
+    rejects([&] { hello(incompatible); }, "need at least one full residual row");
+    rejects([&] { encode(layers, first); }, "no windows in prefill-only mode");
+    Frame block{{id, 9, 2, 0, 8, Op::Prefill}, Bytes(32)};
+    const auto hidden = response(block.label);
+    rejects([&] { shape(layers, hidden); }, "unfragmented block too large");
+    Fragments parts{hidden};
+    const auto initial = parts.next(layers);
+    expect(initial.rows == 3 && !initial.pos, "frame floor excludes partial rows");
+    parts.accept(layers, initial);
+    for (auto changed : {initial, parts.next(layers)}) {
+        if (changed.pos) changed.pos = 6;
+        rejects([&] { parts.accept(layers, changed); }, "duplicate or missing fragment");
+    }
+    for (auto field : {0, 1, 2, 3, 4, 5}) {
+        auto changed = parts.next(layers);
+        if (field == 0) ++changed.seq;
+        if (field == 1) ++changed.epoch;
+        if (field == 2) --changed.pos;
+        if (field == 3) changed.rows = 0;
+        if (field == 4) --changed.rows;
+        if (field == 5) changed.op = Op::Prefill;
+        rejects([&] { parts.accept(layers, changed); }, "wrong fragment identity, position or length");
+    }
+    expect(parts.received == 3 && !parts.complete(), "no advancement on bad fragments");
+    parts.accept(layers, parts.next(layers));
+    expect(parts.next(layers).pos == 6 && parts.next(layers).rows == 2, "short final frame");
+    parts.accept(layers, parts.next(layers));
+    expect(parts.complete(), "complete block coverage");
+    rejects([&] { parts.accept(layers, initial); }, "extra fragment");
+    Progress blocks;
+    blocks.advance(layers, offer);
+    rejects([&] { blocks.advance(layers, chunk); }, "one subchunk is not a request");
+    blocks.advance(layers, block);
+    expect(!blocks.pos && blocks.pending == 2 && !blocks.committed, "sending is not confirmation");
+    auto finish = barrier;
+    finish.label.pos = 9;
+    rejects([&] { blocks.advance(layers, finish); }, "early prompt drain");
+    auto remainder = tail;
+    remainder.label.pos = 8;
+    blocks.advance(layers, remainder);
+    expect(blocks.pos == 8 && blocks.pending == 3 && blocks.committed == 2, "next request confirms previous block");
+    auto abort = finish;
+    abort.label.op = Op::Cancel;
+    abort.label.pos = 8;
+    auto interrupted = blocks;
+    rejects([&] { interrupted.advance(layers, abort); }, "cancel must name in-flight request");
+    put(abort.data, 0, uint64_t{3});
+    interrupted.advance(layers, abort);
+    expect(interrupted.finished && interrupted.pos == 8 && !interrupted.pending && interrupted.committed == 2,
+           "cancel terminates at the last confirmed prefix");
+    rejects([&] { interrupted.advance(layers, finish); }, "cancelled worker cannot continue");
+    blocks.advance(layers, finish);
+    expect(blocks.finished && blocks.pos == 9 && blocks.committed == 3 && !blocks.pending, "drain confirms short tail");
+
+    auto session = layers;
+    session.recovery = true;
+    session.frame = 160;
+    const Frame connected{start.label, hello(session)};
+    expect(get<uint32_t>(connected.data, 44) == 6 && connected.data.size() == 52, "recoverable layer plan");
+    auto only = session;
+    only.recovery = false;
+    rejects([&] { validate(only, connected, crc32c(connected.data)); }, "prefill-only peer cannot enter windows");
+    expect(shape(session, {id, 9, 2, 0, 0, Op::Status}).bytes == 52 &&
+           shape(session, {id, 9, 2, 0, 0, Op::State}).bytes == 48, "recovery frame sizes");
+    Progress walk;
+    walk.advance(session, connected);
+    walk.advance(session, block);
+    const auto partial = walk.status(session, block, 42);
+    expect(!walk.pos && walk.executed() == 8 && get<uint64_t>(partial, 16) == 0 &&
+           get<uint64_t>(partial, 24) == 42 && get<uint64_t>(partial, 32) == 2 &&
+           get<uint32_t>(partial, 40) == 1, "reconnect describes the confirmed prefix, not the executed block");
+    walk.advance(session, remainder);
+    auto window = first;
+    window.label.pos = 9;
+    window.data.resize(28);
+    rejects([&] { walk.advance(session, abort); }, "no window cancellation during prefill");
+    rejects([&] { walk.advance(session, window); }, "must confirm the last block before a window");
+    walk.advance(session, finish);
+    expect(walk.prompt_done && !walk.finished && !walk.pending && walk.committed == 3 && walk.pos == 9,
+           "layer drain opens the first window");
+    walk.advance(session, window);
+    expect(walk.pending == 5 && walk.executed() == 9, "speculative window does not advance the prefix");
+
     auto recovery = plan;
     recovery.recovery = true;
     Frame status{{id, 9, 6, 6, 0, Op::Status}, hello(recovery)};

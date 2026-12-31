@@ -86,10 +86,11 @@ struct LayerCheck {
         return true;
     }
 
-    bool check(Trace& trace, Path path, int64_t rows, int64_t streamed, std::string& err) {
+    bool check(Trace& trace, Path path, int64_t rows, int64_t streamed, std::string& err,
+               int64_t begin = 0, int64_t end = core::kCompiledGeometry.n_layers) {
         const auto& geometry = core::kCompiledGeometry;
         const auto& layout = kernels::cpu::expert_layout();
-        const auto layers = geometry.n_layers;
+        const auto layers = end - begin;
         const auto slots = geometry.n_expert_used;
         std::sort(trace.begin(), trace.end(), [](const auto& left, const auto& right) {
             return std::tie(left.pos, left.layer) < std::tie(right.pos, right.layer);
@@ -98,7 +99,7 @@ struct LayerCheck {
         for (size_t index = 0; index < trace.size(); ++index) {
             const auto& record = trace[index];
             const auto pos = (int64_t) index / layers * size;
-            const auto layer = (int64_t) index % layers;
+            const auto layer = begin + (int64_t) index % layers;
             const auto count = std::min(size, rows - pos) * slots;
             const auto label = "layer " + std::to_string(layer) + " block at " + std::to_string(pos);
             if (record.layer != layer || record.pos != pos || record.capacity != size ||
@@ -113,13 +114,13 @@ struct LayerCheck {
             }
             if (!missing.empty()) return fail(err, label + ": missing expert upload");
             if (path != Path::External) {
-                const auto& ref = reference.at(index);
+                const auto& ref = reference.at(pos / size * geometry.n_layers + layer);
                 if (!same(ref.ids, record.ids, label + " expert IDs", err, slots) ||
                     !same(ref.weights, record.weights, label + " route weights", err, slots)) return false;
             }
         }
         if (streamed) return fail(err, "expert stream count mismatch");
-        if (path == Path::External) reference = std::move(trace);
+        if (path == Path::External && layers == geometry.n_layers) reference = std::move(trace);
         return true;
     }
 

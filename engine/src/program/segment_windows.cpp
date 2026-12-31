@@ -1,6 +1,7 @@
 // P1.3: compare a native chain and a copy between independent stages with a
 // whole-model T=1 replay. Keep only the reference prefixes on the host.
 #include "segment_probe.hpp"
+#include "segment_layer_major.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/program/segment_window.hpp"
 #include "strata/prefill/prefill.hpp"
@@ -31,7 +32,8 @@ struct Stage {
 using Reference = std::vector<Result>;
 
 bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt,
-         Path path, Reference& ref, int& trials, std::string& err, int64_t chunk = 512, Result* rows = nullptr) {
+         Path path, Reference& ref, int& trials, std::string& err, int64_t chunk = 512, Result* rows = nullptr,
+         LayerCheck* layer = nullptr) {
     const bool split = path != Path::Whole, external = path == Path::External;
     const auto n = (int64_t) prompt.size();
     kernels::cpu::ExpertPool pool(4, false);
@@ -45,6 +47,7 @@ bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& pr
     if (!open(head, 0, split ? cut : -1) || (split && !open(tail, cut, -1))) return false;
     const auto& g = head.seg.geometry();
     if (n > 1) {
+        LayerCheck::Trace trace;
         prefill::Prefill first, second;
         first.set_stage(0, head.seg.layer_end(), split ? &second : nullptr);
         if (split) second.set_stage(cut, -1, nullptr);
@@ -55,10 +58,18 @@ bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& pr
             first.observe_before_layer = cut;
             first.on_layer_rows = record(rows->boundary);
             first.on_chunk = record(rows->output);
-            first.force_chunk(chunk, n - 1 <= chunk, false);
+            if (layer) first.on_lm_layer = [&](auto&& record) { trace.push_back(std::move(record)); };
+            else first.force_chunk(chunk, n - 1 <= chunk, false);
         }
         if (!init(first, head.seg) || (split && !init(second, tail.seg)) ||
             !first.run(prompt.data(), n - 1, 0, err)) return false;
+        if (layer) {
+            const auto& stats = first.stats();
+            if (stats.tokens != n - 1 || stats.chunk_major_rows || stats.experts_cpu || stats.experts_resident || stats.experts_dma)
+                return fail(err, "unexpected reference prefill path");
+            if (!layer->check(trace, Path::External, n - 1, stats.experts_streamed, err) ||
+                !capture(head.seg, {prompt.begin(), prompt.end() - 1}, *rows, err)) return false;
+        }
     }
     if (!head.window.init(head.seg, pool, n - 1, err)) return false;
     if (split && !tail.window.init(tail.seg, pool, n - 1, err, external ? nullptr : &head.seg.handoff())) return false;
@@ -123,13 +134,14 @@ bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& pr
 }  // namespace
 
 Reference serial_reference(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt,
-                           int64_t chunk, Result* prefill) {
+                           int64_t chunk, Result* prefill, LayerCheck* layer) {
     if (prompt.size() + width + 1 > (size_t) base.max_context) throw std::invalid_argument("window exceeds context");
     for (auto id : prompt) if (id < 0 || id >= core::kCompiledGeometry.n_vocab) throw std::invalid_argument("bad token");
     Reference ref;
     int trials = 0;
     std::string err;
-    if (!run(base, cut, prompt, Path::Whole, ref, trials, err, chunk, prefill)) throw std::runtime_error("serial: " + err);
+    if (layer && !prefill) throw std::invalid_argument("layer-major reference requires prefill rows");
+    if (!run(base, cut, prompt, Path::Whole, ref, trials, err, chunk, prefill, layer)) throw std::runtime_error("serial: " + err);
     return ref;
 }
 

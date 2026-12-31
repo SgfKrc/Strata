@@ -30,6 +30,11 @@ struct Plan {
     bool defer_checks = false;
     static constexpr uint32_t cap = 16u << 20;
     static constexpr uint32_t width = kernels::kVerifyNarrowT;
+    uint32_t super = 0, frame = cap;
+    uint32_t block() const { return super ? super : chunk; }
+    bool prefill_only() const { return super && !recovery; }
+    uint32_t split_position() const { return prefill > super && prefill - super > frame / residual ? super : 0; }
+    uint32_t hello_bytes() const { return super ? 52 : 48; }
     size_t decision_bytes() const { return recovery ? 24 : 16; }
 };
 struct Label {
@@ -78,14 +83,23 @@ inline uint32_t crc32c(std::span<const uint8_t> bytes, uint32_t crc = 0) {
 }
 
 inline Bytes hello(const Plan& p) {
-    // v1 capability 1: FP16 KV, ordinary FP32 chunks, native windows, no taps.
-    Bytes b(48);
+    Bytes b(p.hello_bytes());
     put(b, 0, p.model);
     put(b, 8, p.cut); put(b, 12, p.context); put(b, 16, p.chunk); put(b, 20, p.prefill);
     put(b, 24, p.vocab); put(b, 28, p.residual); put(b, 32, p.native);
     require(!p.defer_checks || (p.service && p.recovery), "deferred checks require service recovery");
-    put(b, 36, p.service ? 1u : p.width); put(b, 40, p.cap);
-    put(b, 44, p.defer_checks ? 4u : p.service ? 3u : p.recovery ? 2u : 1u);
+    if (p.super) {
+        require(!p.service && p.chunk && p.prefill >= p.chunk && p.prefill <= p.context &&
+                p.super <= p.context && !(p.super % p.chunk) && p.residual && !(p.residual % 4) &&
+                p.frame >= p.hello_bytes() && p.frame >= p.residual && p.frame <= p.cap &&
+                p.super <= p.frame / 4, "invalid layer-major plan");
+        if (p.recovery) require(p.prefill < p.context && p.native &&
+                                p.decision_bytes() + uint64_t(p.width) * p.native <= p.frame,
+                                "frame cannot hold a native verification window");
+        put(b, 48, p.super);
+    } else require(p.frame == p.cap, "frame override requires layer-major prefill");
+    put(b, 36, p.prefill_only() ? 0u : p.service ? 1u : p.width); put(b, 40, p.frame);
+    put(b, 44, p.super ? (p.recovery ? 6u : 5u) : p.defer_checks ? 4u : p.service ? 3u : p.recovery ? 2u : 1u);
     return b;
 }
 struct Shape { Format format; uint64_t bytes; };
@@ -95,20 +109,24 @@ inline Shape shape(const Plan& p, const Label& h) {
     switch (h.op) {
     case Op::Hello: case Op::Ready:
         require(h.seq == 1 && !h.pos && !n, "invalid handshake");
-        return {Format::Control, 48};
+        return {Format::Control, p.hello_bytes()};
     case Op::Prefill: case Op::Hidden:
-        require(n && n <= p.chunk && n * p.residual <= p.cap, "invalid prefill length");
+        require(n && n <= p.block() && n * 4 <= p.frame &&
+                ((p.super && h.op == Op::Prefill) || n * p.residual <= p.frame), "invalid prefill length");
+        if (p.super) require(h.pos + n <= p.prefill, "past layer-major prompt");
         return h.op == Op::Prefill ? Shape{Format::Ids, n * 4} : Shape{Format::Residual, n * p.residual};
     case Op::Verify: case Op::Result:
-        require(n && n <= (p.service ? 1u : p.width) && p.decision_bytes() + n * p.native <= p.cap, "invalid window length");
+        require(!p.prefill_only() && n && n <= (p.service ? 1u : p.width) && p.decision_bytes() + n * p.native <= p.frame,
+                "invalid window length");
         return h.op == Op::Verify ? Shape{Format::Ids, p.decision_bytes() + n * 4}
                                   : Shape{Format::Native, p.decision_bytes() + n * p.native};
     case Op::Drain: case Op::Ack:
         require(!n, "drain carries no rows");
         return {Format::Control, h.op == Op::Drain ? 24u : p.decision_bytes()};
     case Op::Status: case Op::State: case Op::Cancel: case Op::Close: case Op::Resume:
-        require(p.recovery && !n && !(p.service && h.op == Op::Resume), "invalid session control");
-        return {Format::Control, h.op == Op::Status || h.op == Op::State ? 48u : h.op == Op::Cancel ? 24u : 8u};
+        require((p.recovery || (p.super && h.op == Op::Cancel)) && !n && !(p.service && h.op == Op::Resume),
+                "invalid session control");
+        return {Format::Control, h.op == Op::Status ? p.hello_bytes() : h.op == Op::State ? 48u : h.op == Op::Cancel ? 24u : 8u};
     case Op::Quit:
         require(p.service && h.seq == 1 && !h.pos && !n, "invalid service shutdown");
         return {Format::Control, 0};
@@ -129,17 +147,39 @@ inline Label response(Label h) {
     }
     return h;
 }
-inline Header encode(const Plan& p, const Frame& f) {
-    const auto& h = f.label;
+struct FragmentGap : std::runtime_error {
+    FragmentGap() : std::runtime_error("non-contiguous hidden fragment") {}
+};
+struct Fragments {
+    Label block;
+    uint32_t received = 0;
+
+    bool complete() const { return received == block.rows; }
+    Label next(const Plan& p) const {
+        require(p.super && block.op == Op::Hidden && block.rows <= p.super && received < block.rows &&
+                block.pos <= p.prefill && block.rows <= p.prefill - block.pos && p.residual && p.frame >= p.residual,
+                "invalid hidden block");
+        auto part = block;
+        part.pos += received;
+        part.rows = std::min(block.rows - received, p.frame / p.residual);
+        return part;
+    }
+    void accept(const Plan& p, const Label& part) {
+        if (part != next(p)) throw FragmentGap();
+        received += part.rows;
+    }
+};
+inline Header encode(const Plan& p, const Label& h, std::span<const uint8_t> data) {
     const auto s = shape(p, h);
-    require(f.data.size() == s.bytes, "incorrect payload size");
+    require(data.size() == s.bytes && s.bytes <= p.frame && s.bytes <= p.cap, "incorrect payload size");
     Header b{'K','S','T','R'};
     put<uint16_t>(b, 4, 1); put(b, 6, h.op); put(b, 16, h.session);
     put(b, 32, h.epoch); put(b, 40, h.seq); put(b, 48, h.pos);
     put(b, 56, h.rows); put(b, 60, s.format); put(b, 64, s.bytes);
-    put(b, 72, crc32c(f.data)); put(b, 12, crc32c(b));
+    put(b, 72, crc32c(data)); put(b, 12, crc32c(b));
     return b;
 }
+inline Header encode(const Plan& p, const Frame& f) { return encode(p, f.label, f.data); }
 inline Label decode(const Plan& p, Header b, const Session& session, uint64_t epoch) {
     const auto crc = get<uint32_t>(b, 12);
     put(b, 12, 0u);
@@ -150,7 +190,7 @@ inline Label decode(const Plan& p, Header b, const Session& session, uint64_t ep
             get<uint32_t>(b, 56), get<Op>(b, 6)};
     require(h.session == session && h.epoch == epoch, "wrong session or epoch");
     const auto s = shape(p, h);
-    require(get<Format>(b, 60) == s.format && get<uint64_t>(b, 64) == s.bytes && s.bytes <= p.cap,
+    require(get<Format>(b, 60) == s.format && get<uint64_t>(b, 64) == s.bytes && s.bytes <= p.frame && s.bytes <= p.cap,
             "invalid format or payload length");
     return h;
 }
@@ -187,6 +227,8 @@ struct Progress {
     uint32_t rows = 0, chunks = 0;
     bool prompt_done = false, finished = false;
 
+    uint64_t executed() const { return prompt_done ? pos : pos + rows; }
+
     uint32_t advance(const Plan& p, const Frame& f) {
         const auto& h = f.label;
         if (h.op == Op::Resume) {
@@ -197,6 +239,32 @@ struct Progress {
         require(!finished, "session already drained");
         if (h.op == Op::Hello) {
             prompt_done = !p.prefill;
+            return 0;
+        }
+        if (p.super && !prompt_done) {
+            if (h.op == Op::Cancel && p.prefill_only()) {
+                require(pending && h.pos == pos && get<uint64_t>(f.data, 0) == pending && !get<uint32_t>(f.data, 8),
+                        "wrong incomplete block");
+                pending = rows = 0;
+                finished = true;
+                return 0;
+            }
+            const auto next = executed();
+            require(h.pos == next, "wrong layer-major position");
+            if (h.op == Op::Prefill) {
+                require(next < p.prefill && h.rows == std::min<uint64_t>(p.super, p.prefill - next),
+                        "incomplete layer-major request");
+            } else {
+                require(h.op == Op::Drain && next == p.prefill && !get<uint64_t>(f.data, 0) && !get<uint32_t>(f.data, 8),
+                        "invalid layer-major drain");
+                prompt_done = true;
+                finished = p.prefill_only();
+            }
+            pos = next;
+            committed = pending;
+            pending = prompt_done ? 0 : h.seq;
+            rows = h.rows;
+            if (rows) ++chunks;
             return 0;
         }
         if (h.op == Op::Prefill) {

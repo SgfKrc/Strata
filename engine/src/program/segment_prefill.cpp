@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -40,6 +41,7 @@ struct Options {
     bool serve = false;
     service::Options service;
     parity::LayerCheck layer;
+    parity::FragmentOptions fragments;
     std::string session, scenario;
     int port = -1;
 };
@@ -49,6 +51,8 @@ void usage() {
                          "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N] "
                          "[--check [--super N [--tail-super N] [--allow-fallback] [--fail-tail-pin tables|rows]] "
                          "| --windows | --loopback PORT --session HEX32 [--recover SCENARIO | "
+                         "--super N [--tail-super N] [--frame-bytes N] [--fragment-fault duplicate|missing|cancel|retry "
+                         "| --recover clean|reconnect|cancel-first|cancel] | "
                          "--serve [--eos-ids IDS] [--defer-state-checks] [--fast-snapshot-crc] "
                          "[--reuse-checkpoint] [--snapshot-views] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
@@ -79,6 +83,15 @@ Options parse(int argc, char** argv) {
             auto& cap = key == "--super" ? o.layer.head_cap : o.layer.tail_cap;
             cap = number<int64_t>(value);
             if (!cap) throw std::invalid_argument("empty super-chunk");
+        } else if (key == "--frame-bytes") {
+            o.fragments.frame = number<uint32_t>(value);
+            if (!o.fragments.frame || o.fragments.frame > strata::program::wire::Plan::cap)
+                throw std::invalid_argument("invalid frame size");
+        } else if (key == "--fragment-fault") {
+            o.fragments.fault = value;
+            if (o.fragments.fault != "duplicate" && o.fragments.fault != "missing" &&
+                o.fragments.fault != "cancel" && o.fragments.fault != "retry")
+                throw std::invalid_argument("unknown fragment fault");
         } else if (key == "--fail-tail-pin") {
             if (std::string_view(value) == "tables") o.layer.fault = Prefill::LmPinFault::Tables;
             else if (std::string_view(value) == "rows") o.layer.fault = Prefill::LmPinFault::Rows;
@@ -99,11 +112,19 @@ Options parse(int argc, char** argv) {
             dest.insert(dest.end(), ids.begin(), ids.end());
         } else throw std::invalid_argument("unknown argument " + std::string(key));
     }
+    const bool network = o.port >= 0 && o.layer.head_cap && !o.serve;
+    const bool layer_session = network && !o.scenario.empty();
+    if (layer_session && (!o.fragments.fault.empty() || (o.scenario != "clean" && o.scenario != "reconnect" &&
+                          o.scenario != "cancel-first" && o.scenario != "cancel")))
+        throw std::invalid_argument("invalid layer-major recovery scenario");
+    if ((!network && (!o.fragments.fault.empty() || o.fragments.frame)) ||
+        (network && (o.layer.fallback || o.layer.fault != Prefill::LmPinFault::None)))
+        throw std::invalid_argument("fragment options require layer-major loopback without fallback");
     if (o.layer.head_cap || o.layer.tail_cap || o.layer.fallback || o.layer.fault != Prefill::LmPinFault::None) {
         if (!o.layer.tail_cap) o.layer.tail_cap = o.layer.head_cap;
         for (auto cap : {o.layer.head_cap, o.layer.tail_cap})
-            if (!o.check || !cap || o.chunk <= 0 || cap > o.base.max_context || cap % o.chunk)
-                throw std::invalid_argument("layer check needs --check --super and whole chunks within context");
+            if ((!o.check && !network) || !cap || o.chunk <= 0 || cap > o.base.max_context || cap % o.chunk)
+                throw std::invalid_argument("layer check needs --check or --loopback, --super and whole chunks within context");
     }
     if (!o.serve && (!o.service.eos.empty() || o.service.defer_checks || o.service.fast_snapshot_crc ||
                      o.service.reuse_checkpoint || o.service.snapshot_views || o.service.fault != service::Fault::None))
@@ -131,20 +152,31 @@ Options parse(int argc, char** argv) {
     if (n < 0) n = period;
     if (n <= 0 || n > o.base.max_context || o.chunk <= 0 || o.chunk > o.base.max_context)
         throw std::invalid_argument("prompt or chunk outside segment context");
+    if (network) {
+        if (!o.fragments.frame) o.fragments.frame = strata::program::wire::Plan::cap;
+        const auto rows = n - int(layer_session);
+        const auto size = strata::prefill::lm_even_size(rows, o.chunk, std::min(o.layer.head_cap, o.layer.tail_cap));
+        const auto part = o.fragments.frame / (core::kCompiledGeometry.hc_dim() * 4);
+        if (rows < o.chunk || !part || size * 4 > o.fragments.frame ||
+            (!o.fragments.fault.empty() && std::min(size, rows - size) <= 2 * part) ||
+            (o.scenario == "reconnect" && std::min(size, rows) <= part))
+            throw std::invalid_argument("invalid layer-major prompt, frame or fault layout");
+        o.layer.size = size;
+    }
     o.ids.resize((size_t) n);
     for (int64_t i = period; i < n; ++i) o.ids[i] = o.ids[i % period];
     return o;
 }
 
+}  // namespace
+namespace strata::program::parity {
 // Keep the original --dump checksum (including its historical offset basis).
-uint64_t checksum(const std::vector<float>& v) {
+uint64_t residual_checksum(const std::vector<float>& v) {
     uint64_t h = 1469598103934665603ull;
     for (auto b : std::as_bytes(std::span(v))) h = (h ^ (uint8_t) b) * 1099511628211ull;
     return h;
 }
 
-}  // namespace
-namespace strata::program::parity {
 RowObserver record(Rows& rows) {
     return [&rows](const float* r, int64_t count, int64_t pos, std::string& e) {
         return rows.append(pos, count, [r](float* dst, size_t bytes) {
@@ -215,8 +247,6 @@ bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, st
     return true;
 }
 
-}  // namespace strata::program::parity
-namespace {
 // Use the serving driver's native final mix and projection, with the last prompt row consumed once.
 bool project(LayerSegment& last, Result& out, std::string& err) {
     const auto* head = last.output_head();
@@ -236,6 +266,10 @@ bool project(LayerSegment& last, Result& out, std::string& err) {
         cudaStreamSynchronize(stream) != cudaSuccess) return fail(err, "logits copy failed");
     return out.predict(err);
 }
+
+}  // namespace strata::program::parity
+namespace {
+using parity::project;
 
 // Finish both Prefills before dropping a segment. Check the surviving mapping with
 // a real copy, as a pointer comparison alone cannot detect a prematurely closed view.
@@ -396,8 +430,9 @@ void fixed_settings(const parity::LayerCheck& layer) {
 int main(int argc, char** argv) try {
     auto o = parse(argc, argv);
     fixed_settings(o.layer);
-    if (o.port >= 0) {
-        parity::loopback(o.base, o.cut, o.ids, o.chunk, o.session, (uint16_t) o.port, o.scenario, o.service);
+    if (o.port >= 0 && (!o.layer.head_cap || !o.scenario.empty())) {
+        parity::loopback(o.base, o.cut, o.ids, o.chunk, o.session, (uint16_t) o.port, o.scenario, o.service,
+                         o.layer.head_cap ? &o.layer : nullptr, o.fragments.frame);
         return 0;
     }
     if (o.windows) {
@@ -415,6 +450,20 @@ int main(int argc, char** argv) try {
         }
         return result;
     };
+    if (o.port >= 0) {
+        const auto session = parity::session_id(o.session);
+        std::optional<Result> reference;
+        if (o.port) {
+            o.check = true;
+            const auto planned = o.layer.size;
+            reference = execute(Path::External);
+            if (o.layer.size != planned) throw std::runtime_error("reference cannot admit the requested layout");
+            execute(Path::Whole, &*reference);
+        }
+        parity::layer_loopback(o.base, o.cut, o.ids, o.chunk, session, uint16_t(o.port), o.fragments, o.layer,
+                               reference ? &*reference : nullptr);
+        return 0;
+    }
     auto result = execute(!o.layer.head_cap && (o.check || !o.cut) ? Path::Whole : Path::External);
     if (o.check) {
         execute(Path::Native, &result);
@@ -429,7 +478,7 @@ int main(int argc, char** argv) try {
     }
     std::printf("{\"event\":\"prefill\",\"ok\":true,\"cut\":%lld,\"chunk\":%lld,\"n\":%lld,\"hlen\":%llu,"
                 "\"mode\":\"%s\",\"checked\":%s,\"chunks\":%lld,\"layers\":%lld",
-                (long long) o.cut, (long long) o.chunk, (long long) n, (unsigned long long) checksum(data),
+                (long long) o.cut, (long long) o.chunk, (long long) n, (unsigned long long) parity::residual_checksum(data),
                 o.layer.size ? "layer_major" : "chunk_major",
                 o.check ? "true" : "false", (long long) ((n + o.chunk - 1) / o.chunk), (long long) g.n_layers);
     if (o.check) std::printf(",\"boundary_rows\":%lld,\"state_tensors\":%zu,\"vocab\":%zu,\"greedy\":%lld",

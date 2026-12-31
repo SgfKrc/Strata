@@ -20,6 +20,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace strata::program::wire {
@@ -131,6 +132,8 @@ class Channel {
 public:
     uint64_t sent = 0, received = 0;
     unsigned reconnects = 0;
+    unsigned fragments = 0;
+    uint64_t payload = 0;
     uint64_t epoch = 1;
     Channel(uint16_t port, Plan& p, Session session) : port_(port), plan_(p), session_(session) {
         connect();
@@ -170,7 +173,9 @@ public:
             read(std::span(b).subspan(1));
         } else if (!read(b, allow_eof)) return false;
         const auto h = decode(plan_, b, session_, epoch);
-        if (expected) require(h == *expected, "mismatched response");
+        if (expected && plan_.super && expected->op == Op::Hidden)
+            require(h.op == expected->op && h.seq == expected->seq, "wrong fragment operation or sequence");
+        else if (expected) require(h == *expected, "mismatched response");
         else if (opening) require(h.op == Op::Hello || h.op == Op::Status || h.op == Op::Quit, "expected service start");
         else if (h.op != Op::Close) (void) response(h);
         frame.label = h;
@@ -181,9 +186,44 @@ public:
         else validate(plan_, frame, crc);
         return true;
     }
-    void send(const Frame& f) {
-        write(encode(plan_, f));
-        write(f.data);
+    void send(const Label& label, std::span<const uint8_t> data) {
+        write(encode(plan_, label, data));
+        write(data);
+    }
+    void send(const Frame& f) { send(f.label, f.data); }
+    void send_block(const Frame& reply, std::string_view fault) {
+        Fragments parts{reply.label};
+        auto emit = [&](const Label& part) {
+            const auto offset = (part.pos - reply.label.pos) * plan_.residual;
+            const auto bytes = std::span(reply.data).subspan(offset, part.rows * plan_.residual);
+            send(part, bytes);
+            ++fragments;
+            payload += bytes.size();
+        };
+        while (!parts.complete()) {
+            const auto label = parts.next(plan_);
+            emit(label);
+            parts.accept(plan_, label);
+            if (!fault.empty()) {
+                if (fault == "duplicate") emit(label);
+                if (fault == "missing") {
+                    parts.accept(plan_, parts.next(plan_));
+                    emit(parts.next(plan_));
+                }
+                return;
+            }
+        }
+    }
+    void receive_part(Fragments& parts, Frame& part, std::span<float> rows = {}, bool repeat = false) {
+        const auto offset = size_t(parts.received) * plan_.residual / sizeof(float);
+        receive(part, &parts.block);
+        ++fragments;
+        payload += part.data.size();
+        parts.accept(plan_, part.label);
+        if (rows.empty()) return;
+        require(rows.size_bytes() == size_t(parts.block.rows) * plan_.residual, "invalid block buffer");
+        if (repeat) require(!std::memcmp(rows.data() + offset, part.data.data(), part.data.size()), "changed retry");
+        else std::memcpy(rows.data() + offset, part.data.data(), part.data.size());
     }
     // Exercise a split header and a write spanning two messages. The second
     // HELLO is the very same request, so no second operation is in flight.
