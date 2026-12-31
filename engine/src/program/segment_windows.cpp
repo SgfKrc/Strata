@@ -67,7 +67,7 @@ bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& pr
             const auto& stats = first.stats();
             if (stats.tokens != n - 1 || stats.chunk_major_rows || stats.experts_cpu || stats.experts_resident || stats.experts_dma)
                 return fail(err, "unexpected reference prefill path");
-            if (!layer->check(trace, Path::External, n - 1, stats.experts_streamed, err) ||
+            if (!layer->check(trace, false, n - 1, stats.experts_streamed, err) ||
                 !capture(head.seg, {prompt.begin(), prompt.end() - 1}, *rows, err)) return false;
         }
     }

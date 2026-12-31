@@ -141,8 +141,9 @@ public:
     void next_epoch() {
         require(plan_.service && epoch < UINT64_MAX, "invalid service epoch");
         ++epoch;
-        sent = received = reconnects = 0;
-        plan_.prefill = 0;
+        sent = received = payload = 0;
+        reconnects = fragments = 0;
+        plan_.service_prompt(0);
     }
     void connect() {
         if (socket_) {

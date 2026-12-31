@@ -68,6 +68,7 @@ struct Stage {
     LayerCheck::Trace trace;
     int64_t fit = 0, uploads = 0;
     uint64_t head_routes = 0, tail_routes = 0, hlen = 0;
+    uint64_t boundary = 0;
     uint64_t interrupted_pos = 0, interrupted_rows = 0;
     core::SessionIdentityBuilder head_state{0};
     core::ConversationCheckpoint saved;
@@ -89,6 +90,12 @@ struct Stage {
         base_state = saved_crc = 0;
         commits = chunks = cancels = timeouts = 0;
         state_checks = state_check_ns = client_ack_ns = 0;
+        if (layer) {
+            layer->size = fit = uploads = 0;
+            boundary = hlen = 0;
+            head_routes = tail_routes = interrupted_pos = interrupted_rows = 0;
+            trace.clear();
+        }
         snapshot = {};
         stop_pos.reset();
     }
@@ -160,20 +167,22 @@ struct Stage {
         check(core::session_model_fingerprint(files, model, err), err);
         return model;
     }
+    void observe_rows(const Plan& plan, Result& rows, int64_t base = 0) {
+        prompt->observe_before_layer = plan.cut;
+        prompt->on_layer_rows = record(rows.boundary, base);
+        prompt->on_chunk = record(rows.output, base);
+    }
     void init_prompt(const Plan& p, Prefill::ExternalHandoff handoff, Result* rows = nullptr) {
         if (!p.prefill) return;
         prompt = std::make_unique<Prefill>();
         prompt->set_stage(segment.layer_begin(), segment.layer_end(), nullptr);
         if (handoff) prompt->set_external_handoff(std::move(handoff));
-        if (rows) {
-            prompt->observe_before_layer = p.cut;
-            prompt->on_layer_rows = record(rows->boundary);
-            prompt->on_chunk = record(rows->output);
-        }
+        if (rows) observe_rows(p, *rows);
         check(prompt->init(segment.weights(), segment.geometry(), segment.session(), segment.experts(), nullptr,
                            nullptr, p.chunk, segment.stream(), err), err);
         if (p.super) {
-            require(layer && layer->size == p.super, "missing layer plan");
+            require(layer && (p.service || layer->size == p.super), "missing layer plan");
+            layer->size = p.super;
             prompt->on_lm_layer = [&](auto&& record) { trace.push_back(std::move(record)); };
             fit = prompt->prepare_external_lm(p.prefill, segment.layer_begin() ? layer->tail_cap : layer->head_cap, err);
             check(fit >= p.super && prompt->agree_external_lm(p.prefill, p.cut, p.chunk, p.super, err), err);
@@ -183,6 +192,10 @@ struct Stage {
         if (p.super) {
             std::span<const float> output;
             check(prompt->run_external_lm(ids, history.size(), input, output, err), err);
+            if (p.service) {
+                const auto rows = input.empty() ? output : input;
+                boundary = history.empty() ? residual_checksum(rows) : residual_checksum(rows, boundary);
+            }
             history.insert(history.end(), ids.begin(), ids.end());
             const auto& stats = prompt->stats();
             require(!prompt->layer_major_mid() && stats.tokens == int64_t(history.size()) &&
@@ -218,10 +231,13 @@ struct Stage {
         const auto executed = int64_t(history.size());
         const auto begin = segment.layer_begin(), end = segment.layer_end();
         uploads = prompt->stats().experts_streamed;
-        check(layer->check(trace, begin ? Path::Whole : Path::External, executed, uploads, err, begin, end), err);
+        check(layer->check(trace, begin && !plan.service, executed, uploads, err, begin, end), err);
         prompt->release_external_lm();
         if (!plan.recovery) return;
-        require(executed == plan.prefill && bool(reference) == bool(begin), "incomplete layer-major prompt");
+        require(executed == plan.prefill && bool(reference) == (begin && !plan.service), "incomplete layer-major prompt");
+        (begin ? tail_routes : head_routes) = route_digest(trace, begin, end, executed);
+        trace.clear();
+        if (plan.service) return;
         Result local(0, 1, 1, false);
         check(capture(segment, history, local, err), err);
         if (reference) {
@@ -230,13 +246,10 @@ struct Stage {
             for (auto it = reference->state.begin(); it != split; ++it) observe(head_state, *it);
             check(compare_state({split, reference->state.end()}, local.state, err), err);
             head_routes = route_digest(layer->reference, 0, begin, executed);
-            tail_routes = route_digest(trace, begin, end, executed);
         } else {
             for (const auto& tensor : local.state) observe(head_state, tensor);
-            head_routes = route_digest(trace, begin, end, executed);
         }
         head_state.u64("prompt-routes", head_routes);
-        trace.clear();
     }
     void begin_windows() {
         prompt.reset();
@@ -253,6 +266,21 @@ struct Stage {
         if (got) check(capture(segment, history, *got, err), err);
         ++commits;
     }
+    void layer_report(const Plan& plan, const Channel& channel) const {
+        std::printf(",\"super\":%u,\"frame\":%u,\"fit\":%lld,\"uploads\":%lld,\"fragments\":%u,\"payload\":%llu,"
+                    "\"interrupted_pos\":%llu,\"interrupted_rows\":%llu",
+                    plan.super, plan.frame, (long long) fit, (long long) uploads, channel.fragments,
+                    (unsigned long long) channel.payload, (unsigned long long) interrupted_pos,
+                    (unsigned long long) interrupted_rows);
+        if (!plan.super) return;
+        if (plan.service) {
+            std::printf(",\"boundary\":%llu", (unsigned long long) boundary);
+            if (segment.layer_begin()) std::printf(",\"hlen\":%llu", (unsigned long long) hlen);
+        }
+        if (!plan.service || !segment.layer_begin())
+            std::printf(",\"head_routes\":\"%016llx\"", (unsigned long long) head_routes);
+        if (segment.layer_begin()) std::printf(",\"tail_routes\":\"%016llx\"", (unsigned long long) tail_routes);
+    }
     void done(const Plan& plan, const Channel& channel, unsigned replays, const char* finish = nullptr,
               size_t cursor = 0) const {
         if (finish) std::printf("DONE ");
@@ -265,6 +293,7 @@ struct Stage {
                     (unsigned long long) channel.sent, (unsigned long long) channel.received,
                     (unsigned long long) plan.model, (unsigned long long) prefix(history),
                     (unsigned long long) state_checks, (unsigned long long) state_check_ns);
+        if (plan.service_cap) layer_report(plan, channel);
         if (finish) std::printf(",\"finish\":\"%s\",\"cursor\":%zu,\"client_ack_ns\":%llu",
                                 finish, cursor, (unsigned long long) client_ack_ns);
         else std::printf(",\"cancels\":%u,\"snapshots\":%u,\"snapshot_ns\":%llu,\"snapshot_read_ns\":%llu,"
@@ -289,13 +318,8 @@ struct Stage {
                     (unsigned long long) ch.sent, (unsigned long long) ch.received, (unsigned long long) p.model,
                     (unsigned long long) head_state.digest(), (unsigned long long) prefix(history));
         if (p.super) {
-            std::printf(",\"super\":%u,\"frame\":%u,\"fit\":%lld,\"uploads\":%lld,\"head_routes\":\"%016llx\","
-                        "\"fragments\":%u,\"payload\":%llu,\"interrupted_pos\":%llu,\"interrupted_rows\":%llu",
-                        p.super, p.frame, (long long) fit, (long long) uploads, (unsigned long long) head_routes,
-                        ch.fragments, (unsigned long long) ch.payload, (unsigned long long) interrupted_pos,
-                        (unsigned long long) interrupted_rows);
-            if (log) std::printf(",\"tail_routes\":\"%016llx\",\"hlen\":%llu", (unsigned long long) tail_routes,
-                                 (unsigned long long) hlen);
+            layer_report(p, ch);
+            if (log) std::printf(",\"hlen\":%llu", (unsigned long long) hlen);
         }
         if (p.recovery) {
             std::printf(",\"scenario\":\"%s\",\"reconnects\":%u,\"cancels\":%u,\"stop_pos\":%zu",
@@ -417,14 +441,18 @@ bool worker(Stage& a, const Plan& p, Channel& ch, service::Fault fault = service
                     if (p.defer_checks) state.reset();
                     else state = a.digest();
                     if (progress.finished && !a.stop_pos) a.stop_pos = progress.pos;
+                    const bool retry = fault == service::Fault::Retry;
+                    if (a.scenario == "reconnect" || retry) {
+                        interrupt_block = p.fragmented() && h.op == Op::Prefill && h.pos == p.split_position();
+                    }
                     if (a.scenario == "reconnect") {
-                        interrupt_block = p.super && h.op == Op::Prefill && h.pos == p.split_position();
                         drop = (!p.super && h.op == Op::Prefill && !h.pos) || (h.op == Op::Verify && h.rows == 8) ||
                                (p.super && ((h.op == Op::Drain && !progress.finished) || (h.op == Op::Verify && h.rows == 1))) ||
                                progress.finished;
                     } else drop = !p.service && h.op == Op::Cancel;
-                    if (fault == service::Fault::Retry)
-                        drop = (h.op == Op::Prefill && !h.pos) || (h.op == Op::Verify && !a.commits) || progress.finished;
+                    if (retry)
+                        drop = (h.op == Op::Prefill && !h.pos && !p.fragmented()) || (p.super && h.op == Op::Drain) ||
+                               (h.op == Op::Verify && !a.commits) || progress.finished;
                 }
                 return out;
             });
@@ -553,7 +581,16 @@ struct Peer {
                 std::vector<float> rows(size_t(count) * plan.residual / sizeof(float));
                 auto hidden = call(Op::Prefill, count, std::move(data), rows);
                 if (!plan.super) std::memcpy(rows.data(), hidden.data(), hidden.size());
+                if (plan.service && plan.super) {
+                    got = Result(count, plan.chunk, plan.residual / 4, true);
+                    tail.observe_rows(plan, got, pos);
+                }
                 tail.chunk(plan, {prompt.data() + pos, count}, rows);
+                if (plan.service && plan.super) {
+                    check(got.complete(tail.err) && same(rows, got.boundary.data, "boundary at " + std::to_string(pos),
+                                                         tail.err, got.boundary.width), tail.err);
+                    tail.hlen = pos ? residual_checksum(got.output.data, tail.hlen) : residual_checksum(got.output.data);
+                }
             }
             if (expected) {
                 const auto width = expected->output.width;
@@ -563,7 +600,7 @@ struct Peer {
             }
             if (plan.super) {
                 tail.finish_layer(plan, expected);
-                tail.hlen = residual_checksum(got.output.data);
+                if (expected) tail.hlen = residual_checksum(got.output.data);
             }
             barrier(Op::Drain);
         }
@@ -862,7 +899,7 @@ void serve(Stage& stage, Plan& plan, Channel& channel, Session session, const se
                 return;
             }
             const auto request = service::parse(command, plan.context, plan.vocab);
-            plan.prefill = uint32_t(request.prompt.size() - 1);
+            plan.service_prompt(uint32_t(request.prompt.size() - 1));
             Peer peer{stage, plan, channel, session};
             generate(peer, request, options.eos);
         }
@@ -967,7 +1004,8 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
            uint32_t(g.hc_dim() * 4), uint32_t(core::Verifier::handoff_floats(g) * 4), serving || !scenario.empty(),
            serving, options.defer_checks};
     if (layer) {
-        p.super = uint32_t(layer->size);
+        if (serving) p.service_cap = uint32_t(std::min(layer->head_cap, layer->tail_cap));
+        else p.super = uint32_t(layer->size);
         p.frame = frame;
         (void) hello(p);
     } else require(uint64_t(p.chunk) * p.residual <= p.cap, "chunk exceeds frame cap");

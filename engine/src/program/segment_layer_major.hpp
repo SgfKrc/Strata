@@ -86,7 +86,7 @@ struct LayerCheck {
         return true;
     }
 
-    bool check(Trace& trace, Path path, int64_t rows, int64_t streamed, std::string& err,
+    bool check(Trace& trace, bool compare_reference, int64_t rows, int64_t streamed, std::string& err,
                int64_t begin = 0, int64_t end = core::kCompiledGeometry.n_layers) {
         const auto& geometry = core::kCompiledGeometry;
         const auto& layout = kernels::cpu::expert_layout();
@@ -113,14 +113,14 @@ struct LayerCheck {
                 --streamed;
             }
             if (!missing.empty()) return fail(err, label + ": missing expert upload");
-            if (path != Path::External) {
+            if (compare_reference) {
                 const auto& ref = reference.at(pos / size * geometry.n_layers + layer);
                 if (!same(ref.ids, record.ids, label + " expert IDs", err, slots) ||
                     !same(ref.weights, record.weights, label + " route weights", err, slots)) return false;
             }
         }
         if (streamed) return fail(err, "expert stream count mismatch");
-        if (path == Path::External && layers == geometry.n_layers) reference = std::move(trace);
+        if (!compare_reference && layers == geometry.n_layers) reference = std::move(trace);
         return true;
     }
 

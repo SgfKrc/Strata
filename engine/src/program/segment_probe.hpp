@@ -62,9 +62,9 @@ inline void capture_field(Result& out, SnapshotCapture* snapshot, int64_t layer,
 bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, std::string& err,
              SnapshotCapture* snapshot = nullptr);
 using RowObserver = std::function<bool(const float*, int64_t, int64_t, std::string&)>;
-RowObserver record(Rows& rows);
+RowObserver record(Rows& rows, int64_t base = 0);
 bool project(LayerSegment& last, Result& out, std::string& err);
-uint64_t residual_checksum(const std::vector<float>& data);
+uint64_t residual_checksum(std::span<const float> data, uint64_t hash = 1469598103934665603ull);
 struct LayerCheck;
 struct FragmentOptions {
     uint32_t frame = 0;

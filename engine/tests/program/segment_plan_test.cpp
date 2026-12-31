@@ -463,6 +463,45 @@ static void check_service() {
     rejects([&] { shape(plan, {session, 2, 2, 0, 0, Op::Resume}); }, "no implicit service history");
     rejects([&] { shape(plan, {session, 2, 2, 0, 0, Op::Quit}); }, "no mid-request shutdown");
     expect(shape(plan, {session, 2, 4, 1, 0, Op::Closed}).bytes == 8, "echo prefix before retiring epoch");
+    auto layers = plan;
+    layers.residual = 32;
+    layers.service_cap = 12;
+    layers.frame = 97;
+    layers.service_prompt(0);
+    auto client = layers;
+    auto offer = start;
+    rejects([&] { admit(layers, start, crc32c(start.data)); }, "no silent downgrade for an empty prompt");
+    for (auto [rows, size] : {std::pair{25u, 12u}, {0u, 0u}, {3u, 0u}, {4u, 4u}, {13u, 8u}}) {
+        client.service_prompt(rows);
+        offer.data = hello(client);
+        expect(offer.data.size() == 52 && get<uint32_t>(offer.data, 44) == 7 && get<uint32_t>(offer.data, 36) == 1 &&
+               get<uint32_t>(offer.data, 48) == size, "service negotiates an even layout for this prompt only");
+        admit(layers, offer, crc32c(offer.data));
+        expect(layers.prefill == rows && layers.super == size, "admitted service prompt");
+    }
+    expect(layers.fragmented() && layers.split_position() == 8, "partial reply at the second block");
+    expect(shape(layers, {session, 2, 2, 0, 1, Op::Result}).bytes == 40, "single native result fits");
+    rejects([&] { shape(layers, {session, 2, 2, 0, 2, Op::Verify}); }, "layer service is T=1 only");
+    rejects([&] { shape(layers, {session, 2, 2, 0, 0, Op::Resume}); }, "layer service cannot resume");
+    for (auto [offset, value] : {std::pair{20u, 0u}, {40u, 96u}, {44u, 6u}, {44u, 8u}, {48u, 0u}, {48u, 12u}}) {
+        auto wrong = offer;
+        put(wrong.data, offset, value);
+        rejects([&] { admit(layers, wrong, crc32c(wrong.data)); }, "refuse inconsistent layer service plan");
+        expect(layers.prefill == 13 && layers.super == 8, "failed admission cannot mutate the live plan");
+    }
+    client.defer_checks = true;
+    offer.data = hello(client);
+    expect(get<uint32_t>(offer.data, 44) == 8, "deferred layer service");
+    rejects([&] { admit(layers, offer, crc32c(offer.data)); }, "refuse deferred layer service on eager peer");
+    layers.defer_checks = true;
+    offer.label.op = Op::Status;
+    admit(layers, offer, crc32c(offer.data));
+    client.service_prompt(4);
+    offer.data = hello(client);
+    rejects([&] { validate(layers, offer, crc32c(offer.data)); }, "mid-request STATUS cannot renegotiate layout");
+    client.service_prompt(3);
+    client.frame = 95;
+    rejects([&] { hello(client); }, "short ordinary prefix must fit one frame");
     plan.service = false;
     rejects([&] { shape(plan, {session, 2, 4, 1, 0, Op::Closed}); }, "service reply on probe channel");
     rejects([&] { decode(plan, encode(plan, start), session, 3); }, "previous service request");

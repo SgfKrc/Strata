@@ -3,6 +3,7 @@
 #pragma once
 
 #include "strata/kernels/window_limits.hpp"
+#include "strata/prefill/lm_walk_rule.hpp"
 
 #include <algorithm>
 #include <array>
@@ -30,11 +31,24 @@ struct Plan {
     bool defer_checks = false;
     static constexpr uint32_t cap = 16u << 20;
     static constexpr uint32_t width = kernels::kVerifyNarrowT;
-    uint32_t super = 0, frame = cap;
+    uint32_t super = 0, frame = cap, service_cap = 0;
+    uint32_t service_size(uint32_t rows) const {
+        return service_cap && rows >= chunk ? uint32_t(prefill::lm_even_size(rows, chunk, service_cap)) : 0;
+    }
+    void service_prompt(uint32_t rows) {
+        prefill = rows;
+        super = service_size(rows);
+    }
     uint32_t block() const { return super ? super : chunk; }
     bool prefill_only() const { return super && !recovery; }
-    uint32_t split_position() const { return prefill > super && prefill - super > frame / residual ? super : 0; }
-    uint32_t hello_bytes() const { return super ? 52 : 48; }
+    uint32_t window_width() const { return prefill_only() ? 0u : service ? 1u : width; }
+    bool fragmented() const { return residual && std::min(super, prefill) > frame / residual; }
+    uint32_t split_position() const { return fragmented() && prefill > super && prefill - super > frame / residual ? super : 0; }
+    uint32_t hello_bytes() const { return super || service_cap ? 52 : 48; }
+    uint32_t capability() const {
+        if (service) return (service_cap ? 7u : 3u) + uint32_t(defer_checks);
+        return (super ? 5u : 1u) + uint32_t(recovery);
+    }
     size_t decision_bytes() const { return recovery ? 24 : 16; }
 };
 struct Label {
@@ -88,18 +102,23 @@ inline Bytes hello(const Plan& p) {
     put(b, 8, p.cut); put(b, 12, p.context); put(b, 16, p.chunk); put(b, 20, p.prefill);
     put(b, 24, p.vocab); put(b, 28, p.residual); put(b, 32, p.native);
     require(!p.defer_checks || (p.service && p.recovery), "deferred checks require service recovery");
-    if (p.super) {
-        require(!p.service && p.chunk && p.prefill >= p.chunk && p.prefill <= p.context &&
+    if (p.super || p.service_cap) {
+        if (p.service_cap) {
+            require(p.service && p.recovery && p.chunk && p.service_cap <= p.context && !(p.service_cap % p.chunk) &&
+                    p.super == p.service_size(p.prefill), "invalid layer-major service layout");
+            require(p.super || uint64_t(p.prefill) * p.residual <= p.frame, "short prompt exceeds frame cap");
+        } else require(!p.service && p.prefill >= p.chunk, "invalid layer-major prompt");
+        require(p.chunk && p.prefill <= p.context &&
                 p.super <= p.context && !(p.super % p.chunk) && p.residual && !(p.residual % 4) &&
                 p.frame >= p.hello_bytes() && p.frame >= p.residual && p.frame <= p.cap &&
                 p.super <= p.frame / 4, "invalid layer-major plan");
         if (p.recovery) require(p.prefill < p.context && p.native &&
-                                p.decision_bytes() + uint64_t(p.width) * p.native <= p.frame,
+                                p.decision_bytes() + uint64_t(p.window_width()) * p.native <= p.frame,
                                 "frame cannot hold a native verification window");
         put(b, 48, p.super);
     } else require(p.frame == p.cap, "frame override requires layer-major prefill");
-    put(b, 36, p.prefill_only() ? 0u : p.service ? 1u : p.width); put(b, 40, p.frame);
-    put(b, 44, p.super ? (p.recovery ? 6u : 5u) : p.defer_checks ? 4u : p.service ? 3u : p.recovery ? 2u : 1u);
+    put(b, 36, p.window_width()); put(b, 40, p.frame);
+    put(b, 44, p.capability());
     return b;
 }
 struct Shape { Format format; uint64_t bytes; };
@@ -116,7 +135,7 @@ inline Shape shape(const Plan& p, const Label& h) {
         if (p.super) require(h.pos + n <= p.prefill, "past layer-major prompt");
         return h.op == Op::Prefill ? Shape{Format::Ids, n * 4} : Shape{Format::Residual, n * p.residual};
     case Op::Verify: case Op::Result:
-        require(!p.prefill_only() && n && n <= (p.service ? 1u : p.width) && p.decision_bytes() + n * p.native <= p.frame,
+        require(n && n <= p.window_width() && p.decision_bytes() + n * p.native <= p.frame,
                 "invalid window length");
         return h.op == Op::Verify ? Shape{Format::Ids, p.decision_bytes() + n * 4}
                                   : Shape{Format::Native, p.decision_bytes() + n * p.native};
@@ -213,7 +232,7 @@ inline void validate(const Plan& p, const Frame& f, uint32_t crc) {
 inline void admit(Plan& plan, const Frame& frame, uint32_t crc) {
     require(plan.service && (frame.label.op == Op::Hello || frame.label.op == Op::Status), "expected service handshake");
     auto candidate = plan;
-    candidate.prefill = get<uint32_t>(frame.data, 20);
+    candidate.service_prompt(get<uint32_t>(frame.data, 20));
     require(candidate.prefill < plan.context, "prompt leaves no first window");
     validate(candidate, frame, crc);
     plan = candidate;

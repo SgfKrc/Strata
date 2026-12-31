@@ -53,7 +53,8 @@ void usage() {
                          "| --windows | --loopback PORT --session HEX32 [--recover SCENARIO | "
                          "--super N [--tail-super N] [--frame-bytes N] [--fragment-fault duplicate|missing|cancel|retry "
                          "| --recover clean|reconnect|cancel-first|cancel] | "
-                         "--serve [--eos-ids IDS] [--defer-state-checks] [--fast-snapshot-crc] "
+                         "--serve [--super N [--tail-super N] [--frame-bytes N]] [--eos-ids IDS] "
+                         "[--defer-state-checks] [--fast-snapshot-crc] "
                          "[--reuse-checkpoint] [--snapshot-views] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
 }
@@ -112,12 +113,12 @@ Options parse(int argc, char** argv) {
             dest.insert(dest.end(), ids.begin(), ids.end());
         } else throw std::invalid_argument("unknown argument " + std::string(key));
     }
-    const bool network = o.port >= 0 && o.layer.head_cap && !o.serve;
+    const bool network = o.port >= 0 && o.layer.head_cap;
     const bool layer_session = network && !o.scenario.empty();
     if (layer_session && (!o.fragments.fault.empty() || (o.scenario != "clean" && o.scenario != "reconnect" &&
                           o.scenario != "cancel-first" && o.scenario != "cancel")))
         throw std::invalid_argument("invalid layer-major recovery scenario");
-    if ((!network && (!o.fragments.fault.empty() || o.fragments.frame)) ||
+    if ((o.serve && !o.fragments.fault.empty()) || (!network && (!o.fragments.fault.empty() || o.fragments.frame)) ||
         (network && (o.layer.fallback || o.layer.fault != Prefill::LmPinFault::None)))
         throw std::invalid_argument("fragment options require layer-major loopback without fallback");
     if (o.layer.head_cap || o.layer.tail_cap || o.layer.fallback || o.layer.fault != Prefill::LmPinFault::None) {
@@ -142,6 +143,7 @@ Options parse(int argc, char** argv) {
     std::string err;
     if (o.cut && !strata::program::plan_ranges(core::kCompiledGeometry.n_layers, {o.cut}, plan, err))
         throw std::invalid_argument(err);
+    if (network && !o.fragments.frame) o.fragments.frame = strata::program::wire::Plan::cap;
     if (o.serve) {
         if (o.chunk < 1) throw std::invalid_argument("empty service chunk");
         if (o.service.eos.empty()) o.service.eos = {248044, 248046};
@@ -153,7 +155,6 @@ Options parse(int argc, char** argv) {
     if (n <= 0 || n > o.base.max_context || o.chunk <= 0 || o.chunk > o.base.max_context)
         throw std::invalid_argument("prompt or chunk outside segment context");
     if (network) {
-        if (!o.fragments.frame) o.fragments.frame = strata::program::wire::Plan::cap;
         const auto rows = n - int(layer_session);
         const auto size = strata::prefill::lm_even_size(rows, o.chunk, std::min(o.layer.head_cap, o.layer.tail_cap));
         const auto part = o.fragments.frame / (core::kCompiledGeometry.hc_dim() * 4);
@@ -171,15 +172,14 @@ Options parse(int argc, char** argv) {
 }  // namespace
 namespace strata::program::parity {
 // Keep the original --dump checksum (including its historical offset basis).
-uint64_t residual_checksum(const std::vector<float>& v) {
-    uint64_t h = 1469598103934665603ull;
-    for (auto b : std::as_bytes(std::span(v))) h = (h ^ (uint8_t) b) * 1099511628211ull;
-    return h;
+uint64_t residual_checksum(std::span<const float> data, uint64_t hash) {
+    for (auto byte : std::as_bytes(data)) hash = (hash ^ (uint8_t) byte) * 1099511628211ull;
+    return hash;
 }
 
-RowObserver record(Rows& rows) {
-    return [&rows](const float* r, int64_t count, int64_t pos, std::string& e) {
-        return rows.append(pos, count, [r](float* dst, size_t bytes) {
+RowObserver record(Rows& rows, int64_t base) {
+    return [&rows, base](const float* r, int64_t count, int64_t pos, std::string& e) {
+        return rows.append(pos - base, count, [r](float* dst, size_t bytes) {
             return cudaMemcpy(dst, r, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
         }, e);
     };
@@ -377,7 +377,7 @@ bool run(Options& o, Path path, Result& out, std::string& err) {
         if (layer.size) {
             trace.insert(trace.end(), std::make_move_iterator(tail_trace.begin()), std::make_move_iterator(tail_trace.end()));
             const auto streamed = first.stats().experts_streamed + (split ? second.stats().experts_streamed : 0);
-            if (!layer.check(trace, path, n, streamed, err)) return false;
+            if (!layer.check(trace, path != Path::External, n, streamed, err)) return false;
         } else if (layer.head_cap) {
             for (const auto& ids : routes)
                 if ((int64_t) ids.size() != n * head.geometry().n_expert_used) return fail(err, "fallback routing incomplete");
@@ -430,7 +430,7 @@ void fixed_settings(const parity::LayerCheck& layer) {
 int main(int argc, char** argv) try {
     auto o = parse(argc, argv);
     fixed_settings(o.layer);
-    if (o.port >= 0 && (!o.layer.head_cap || !o.scenario.empty())) {
+    if (o.port >= 0 && (o.serve || !o.layer.head_cap || !o.scenario.empty())) {
         parity::loopback(o.base, o.cut, o.ids, o.chunk, o.session, (uint16_t) o.port, o.scenario, o.service,
                          o.layer.head_cap ? &o.layer : nullptr, o.fragments.frame);
         return 0;
