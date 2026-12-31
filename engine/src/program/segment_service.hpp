@@ -19,6 +19,7 @@ struct Options {
     bool reuse_checkpoint = false;
     bool snapshot_views = false;
     bool measure_prefill = false;
+    bool time_service = false;
     Fault fault = Fault::None;
 };
 

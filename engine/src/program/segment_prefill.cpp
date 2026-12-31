@@ -54,7 +54,7 @@ void usage() {
                          "--super N [--tail-super N] [--frame-bytes N] [--fragment-fault duplicate|missing|cancel|retry "
                          "| --recover clean|reconnect|cancel-first|cancel] | "
                          "--serve [--super N [--tail-super N] [--frame-bytes N]] [--eos-ids IDS] "
-                         "[--measure-prefill] [--defer-state-checks] [--fast-snapshot-crc] "
+                         "[--measure-prefill] [--time-service] [--defer-state-checks] [--fast-snapshot-crc] "
                          "[--reuse-checkpoint] [--snapshot-views] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
 }
@@ -70,6 +70,7 @@ Options parse(int argc, char** argv) {
         if (key == "--windows") { o.windows = true; continue; }
         if (key == "--serve") { o.serve = true; continue; }
         if (key == "--measure-prefill") { o.service.measure_prefill = true; continue; }
+        if (key == "--time-service") { o.service.time_service = true; continue; }
         if (key == "--defer-state-checks") { o.service.defer_checks = true; continue; }
         if (key == "--fast-snapshot-crc") { o.service.fast_snapshot_crc = true; continue; }
         if (key == "--reuse-checkpoint") { o.service.reuse_checkpoint = true; continue; }
@@ -130,7 +131,7 @@ Options parse(int argc, char** argv) {
     }
     if (!o.serve && (!o.service.eos.empty() || o.service.defer_checks || o.service.fast_snapshot_crc ||
                      o.service.reuse_checkpoint || o.service.snapshot_views || o.service.measure_prefill ||
-                     o.service.fault != service::Fault::None))
+                     o.service.time_service || o.service.fault != service::Fault::None))
         throw std::invalid_argument("service options require --serve");
     if (o.serve && (o.port < 0 || n >= 0 || !o.ids.empty() || !o.scenario.empty()))
         throw std::invalid_argument("--serve needs --loopback and reads GEN requests instead of probe cases");

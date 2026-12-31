@@ -55,6 +55,21 @@ struct SnapshotStats {
     core::SessionIdentityBuilder trace{0};
 };
 
+struct ServiceTiming {
+    uint64_t prefill_ns = 0, close_ns = 0, service_ns = 0;
+    std::vector<uint64_t> window_ns;
+
+    void report() const {
+        std::printf(",\"prefill_ns\":%llu", (unsigned long long) prefill_ns);
+        if (window_ns.empty()) return;
+        std::printf(",\"service_ns\":%llu,\"close_ns\":%llu,\"window_ns\":[",
+                    (unsigned long long) service_ns, (unsigned long long) close_ns);
+        for (size_t index = 0; index < window_ns.size(); ++index)
+            std::printf("%s%llu", index ? "," : "", (unsigned long long) window_ns[index]);
+        std::printf("]");
+    }
+};
+
 uint64_t route_digest(std::span<const Prefill::LmLayer> trace, int64_t begin, int64_t end, int64_t rows);
 
 struct Stage {
@@ -67,7 +82,7 @@ struct Stage {
     LayerCheck* layer = nullptr;
     LayerCheck::Trace trace;
     bool measure_prefill = false;
-    uint64_t prefill_bytes = 0, prefill_ns = 0;
+    uint64_t prefill_bytes = 0;
     std::vector<std::pair<size_t, uint64_t>> layer_flow;
     int64_t fit = 0, uploads = 0;
     uint64_t head_routes = 0, tail_routes = 0, hlen = 0;
@@ -95,7 +110,7 @@ struct Stage {
         state_checks = state_check_ns = client_ack_ns = 0;
         if (layer) {
             layer->size = fit = uploads = 0;
-            prefill_bytes = prefill_ns = 0;
+            prefill_bytes = 0;
             layer_flow.clear();
             boundary = hlen = 0;
             head_routes = tail_routes = interrupted_pos = interrupted_rows = 0;
@@ -289,7 +304,6 @@ struct Stage {
                     (unsigned long long) channel.payload, (unsigned long long) interrupted_pos,
                     (unsigned long long) interrupted_rows);
         if (measure_prefill) {
-            if (segment.layer_begin()) std::printf(",\"prefill_ns\":%llu", (unsigned long long) prefill_ns);
             std::printf(",\"prefill_bytes\":%llu,\"layer_flow\":[", (unsigned long long) prefill_bytes);
             for (size_t index = 0; index < layer_flow.size(); ++index) {
                 const auto [count, digest] = layer_flow[index];
@@ -307,7 +321,7 @@ struct Stage {
         if (segment.layer_begin()) std::printf(",\"tail_routes\":\"%016llx\"", (unsigned long long) tail_routes);
     }
     void done(const Plan& plan, const Channel& channel, unsigned replays, const char* finish = nullptr,
-              size_t cursor = 0) const {
+              size_t cursor = 0, const ServiceTiming* timing = nullptr) const {
         if (finish) std::printf("DONE ");
         std::printf("{\"event\":\"service\",\"role\":\"%s\",\"epoch\":%llu,\"cut\":%u,\"n\":%u,\"chunk\":%u,"
                     "\"chunks\":%u,\"commits\":%u,\"pos\":%zu,\"replays\":%u,\"reconnects\":%u,\"bytes_tx\":%llu,"
@@ -319,6 +333,7 @@ struct Stage {
                     (unsigned long long) plan.model, (unsigned long long) prefix(history),
                     (unsigned long long) state_checks, (unsigned long long) state_check_ns);
         if (plan.service_cap || measure_prefill) layer_report(plan, channel);
+        if (timing) timing->report();
         if (finish) std::printf(",\"finish\":\"%s\",\"cursor\":%zu,\"client_ack_ns\":%llu",
                                 finish, cursor, (unsigned long long) client_ack_ns);
         else std::printf(",\"cancels\":%u,\"snapshots\":%u,\"snapshot_ns\":%llu,\"snapshot_read_ns\":%llu,"
@@ -861,9 +876,10 @@ void coordinator(Stage& b, const Plan& p, Channel& ch, Session session, const Hi
     b.report(p, ch, peer.replays, greedy, state_count, &log);
 }
 
-void generate(Peer& peer, const service::Request& request, const History& eos) {
+void generate(Peer& peer, const service::Request& request, const service::Options& options) {
     auto& tail = peer.tail;
     auto& channel = peer.channel;
+    const auto& eos = options.eos;
     DecisionLog log;
     bool stop = false;
     auto publish = [&](uint64_t seq) {
@@ -877,9 +893,13 @@ void generate(Peer& peer, const service::Request& request, const History& eos) {
             return true;
         });
     };
+    ServiceTiming timing;
+    if (options.time_service) timing.window_ns.reserve(request.limit);
+    const bool timed = options.time_service || tail.measure_prefill;
     const auto started = Clock::now();
     peer.start(request.prompt);
-    if (tail.measure_prefill) tail.prefill_ns = elapsed_ns(started);
+    auto previous = timed ? Clock::now() : started;
+    if (timed) timing.prefill_ns = elapsed_ns(started, previous);
     Tokens ids{int32_t(request.prompt.back())}, pred(1);
     const char* finish = "length";
     for (;;) {
@@ -896,6 +916,11 @@ void generate(Peer& peer, const service::Request& request, const History& eos) {
         require(pred.front() >= 0 && uint32_t(pred.front()) < peer.plan.vocab, "invalid greedy prediction");
         peer.keep = log.record(peer.decision, pred, -1, request.limit - log.output().size());
         tail.commit(ids, peer.keep);
+        if (options.time_service) {
+            const auto committed = Clock::now();
+            timing.window_ns.push_back(elapsed_ns(previous, committed));
+            previous = committed;
+        }
         ids.front() = pred.front();
         const bool ended = std::find(eos.begin(), eos.end(), pred.front()) != eos.end();
         if (ended || log.output().size() == request.limit) {
@@ -909,7 +934,13 @@ void generate(Peer& peer, const service::Request& request, const History& eos) {
     require(log.output().size() == log.cursor() && tail.history.size() == peer.plan.prefill + log.cursor(),
             "unconfirmed service output");
     peer.close();
-    tail.done(peer.plan, channel, peer.replays, finish, log.cursor());
+    if (options.time_service) {
+        const auto closed = Clock::now();
+        timing.close_ns = elapsed_ns(previous, closed);
+        timing.service_ns = elapsed_ns(started, closed);
+        require(timing.window_ns.size() == log.cursor(), "incomplete window timing");
+    }
+    tail.done(peer.plan, channel, peer.replays, finish, log.cursor(), timed ? &timing : nullptr);
 }
 
 void serve(Stage& stage, Plan& plan, Channel& channel, Session session, const service::Options& options, bool head) {
@@ -930,7 +961,7 @@ void serve(Stage& stage, Plan& plan, Channel& channel, Session session, const se
             const auto request = service::parse(command, plan.context, plan.vocab);
             plan.service_prompt(uint32_t(request.prompt.size() - 1));
             Peer peer{stage, plan, channel, session};
-            generate(peer, request, options.eos);
+            generate(peer, request, options);
         }
         stage.reset();
         channel.next_epoch();
