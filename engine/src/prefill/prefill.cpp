@@ -2054,6 +2054,8 @@ struct Prefill::Impl {
     // and its experts - device buffers per prompt (lm_prepare / lm_release), pinned host buffers kept
     struct LmBufs {
         int64_t S = 0;                       // tokens of a super-chunk (0: not allocated)
+        static constexpr int64_t unplanned = -1, in_flight = -2;
+        int64_t external_end = 0, external_next = unplanned;
         bool r_dev = false;                  // its residual rows in VRAM (else R_host, copied per sub-chunk)
         bool dev_borrowed = false;           // true when `dev` is carved from the lent expert-cache tail (do not cudaFree)
         void* dev = nullptr;                 // the one device allocation the pointers below are carved from
@@ -2069,6 +2071,14 @@ struct Prefill::Impl {
         size_t tab_host_n = 0;
         int32_t* idsw_host = nullptr;
         size_t idsw_host_n = 0;
+        void release_host() {
+            if (R_host) cudaFreeHost(R_host);
+            if (tab_host) cudaFreeHost(tab_host);
+            if (idsw_host) cudaFreeHost(idsw_host);
+            R_host = nullptr;
+            tab_host = idsw_host = nullptr;
+            R_host_n = tab_host_n = idsw_host_n = 0;
+        }
         int64_t free_mib = 0;                // VRAM free when the buffers were sized (the log line)
         // host mode: the residual rows of two sub-chunks on the device in turn (the chunk's R and R2), so the copy
         // stream uploads the next one and downloads the last one while the compute stream works on this one
@@ -2240,9 +2250,7 @@ void Prefill::release() {
 #else  // not STRATA_RTX30_CUDA: the base text
     if (impl_->lm.dev) cudaFree(impl_->lm.dev);
 #endif  // STRATA_RTX30_CUDA
-    if (impl_->lm.R_host) cudaFreeHost(impl_->lm.R_host);
-    if (impl_->lm.tab_host) cudaFreeHost(impl_->lm.tab_host);
-    if (impl_->lm.idsw_host) cudaFreeHost(impl_->lm.idsw_host);
+    impl_->lm.release_host();
     for (int b = 0; b < 2; ++b)
         for (cudaEvent_t e : {impl_->lm.ev_in[b], impl_->lm.ev_done[b], impl_->lm.ev_out[b]})
             if (e) cudaEventDestroy(e);
@@ -10952,7 +10960,7 @@ void Prefill::lm_release() {
     m.lm.S = 0;
 }
 
-int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t cap) {
+int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t cap, LmPinFault fault) {
     Impl& m = *impl_;
     if (m.g == nullptr) { why = "not initialized"; return 0; }
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
@@ -11048,7 +11056,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
     const bool rtx30_lm = false;
     const int64_t want = lm_tokens_env() > 0 ? lm_tokens_env() : (lm_by_default_ ? kLmDefaultOnTokens : kLmDefaultTokens);
 #endif  // STRATA_RTX30_CUDA
-    int64_t S = std::max<int64_t>(min_s, want / m.T * m.T);
+    int64_t S = std::max<int64_t>(min_s, (m.lm.external_end ? cap : want) / m.T * m.T);
     S = std::min<int64_t>(S, (n + m.T - 1) / m.T * m.T);
     if (cap > 0) {
         if ((!lm_force_ && cap % m.T != 0) || cap < min_s) { why = "the layer split's stages read different chunks"; return 0; }
@@ -11173,13 +11181,15 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
         have = want_n;
         return true;
     };
-    if (!host_grow(lb.idsw_host, lb.idsw_host_n, idsw) || !host_grow(lb.tab_host, lb.tab_host_n, tab)) {
+    if (!host_grow(lb.idsw_host, lb.idsw_host_n, idsw) || fault == LmPinFault::Tables ||
+        !host_grow(lb.tab_host, lb.tab_host_n, tab)) {
         why = "no pinned RAM for the routing tables"; return 0;
     }
-    if (!r_dev) {
+    if (!r_dev || lb.external_end) {
         int32_t* rh = (int32_t*) lb.R_host;
-        if (!host_grow(rh, lb.R_host_n, (size_t) s_use * D)) { why = "no pinned RAM for the residual rows"; lb.R_host = nullptr; return 0; }
+        const bool ok = fault != LmPinFault::Rows && host_grow(rh, lb.R_host_n, (size_t) s_use * D);
         lb.R_host = (float*) rh;
+        if (!ok) { why = "no pinned RAM for the residual rows"; return 0; }
     }
     const uint64_t bytes = dev_bytes(s_use, r_dev);
     void* d = nullptr;
@@ -11255,9 +11265,8 @@ int64_t Prefill::lm_prepare_chain(int64_t n, std::string& why, bool has_img) {
             // of near-equal size (32K at a 28K fit: 2 x 16K, not 28K + 4K), so a stage's residual rows fit VRAM
             // and a layer split's stages overlap on every super-chunk
             const int64_t T = impl_->T;
-            const int64_t k = (n + cap - 1) / cap;
-            const int64_t even = ((n + k - 1) / k + T - 1) / T * T;
-            if (k < 2 || even >= cap || !lm_even_env()) return cap;
+            const int64_t even = lm_even_size(n, T, cap);
+            if (n <= cap || even >= cap || !lm_even_env()) return cap;
             for (Prefill* p = this; p != nullptr; p = p->next_) {
                 p->lm_release();
                 if (p->lm_prepare(n, why, has_img, even) != even) {
@@ -11280,6 +11289,70 @@ void Prefill::lm_release_chain() {
         if (p->impl_) p->lm_release();
 }
 
+int64_t Prefill::prepare_external_lm(int64_t rows, int64_t cap, std::string& why, LmPinFault fault) {
+    if (!impl_ || !impl_->g || !impl_->ss || impl_->ss->meta_only || impl_->ss->shared_kv ||
+        impl_->lm.S || next_ || next_run_.valid() || hand_in_ || ext_rows_ || embd_rows ||
+        (stage_lb_ == 0 ? !ext_handoff_ : bool(ext_handoff_)) || rows <= 0 || rows > impl_->ss->max_cells ||
+        cap <= 0 || impl_->T <= 0 || cap % impl_->T) {
+        why = "invalid external layer-major request";
+        return 0;
+    }
+#ifdef STRATA_WITH_LOOP
+    if (cyc_ || strata::kernels::loop_adapter().loaded()) { why = "a looped layer split"; return 0; }
+#endif
+    lm_by_default_ = false;
+    impl_->lm.external_end = rows;
+    const auto fit = lm_prepare(rows, why, false, cap, fault);
+    if (!fit) release_external_lm();
+    return fit;
+}
+
+bool Prefill::agree_external_lm(int64_t rows, int64_t cut, int64_t chunk, int64_t cap, std::string& err) {
+    if (!impl_ || rows <= 0 || rows != impl_->lm.external_end || cut != (stage_lb_ ? stage_lb_ : stage_le_) ||
+        impl_->lm.external_next != Impl::LmBufs::unplanned || chunk != impl_->T || cap <= 0 || cap > impl_->lm.S || cap % chunk) {
+        err = "prefill: incompatible external super-chunk";
+        return false;
+    }
+    impl_->lm.S = cap;
+    impl_->lm.external_next = 0;
+    return true;
+}
+
+bool Prefill::run_external_lm(std::span<const int64_t> tokens, int64_t pos, std::span<const float> input,
+                              std::span<const float>& output, std::string& err) {
+    output = {};
+    if (!impl_ || hand_in_ || ext_rows_ || next_ || pos < 0 || pos != impl_->lm.external_next || pos >= impl_->lm.external_end) {
+        err = "prefill: unexpected external super-chunk position";
+        return false;
+    }
+    auto& buffers = impl_->lm;
+    const int64_t count = std::min(buffers.S, buffers.external_end - pos);
+    const size_t elements = (size_t) count * D;
+    if (tokens.size() != (size_t) count || input.size() != (stage_lb_ ? elements : 0) ||
+        std::any_of(tokens.begin(), tokens.end(), [&](int64_t id) { return id < 0 || id >= impl_->g->n_vocab; }) ||
+        std::any_of(input.begin(), input.end(), [](float value) { return !std::isfinite(value); })) {
+        err = "prefill: incomplete or invalid external super-chunk";
+        return false;
+    }
+    if (stage_lb_) std::memcpy(buffers.R_host, input.data(), input.size_bytes());
+    buffers.external_next = Impl::LmBufs::in_flight;
+    if (!run_layer_major(tokens.data(), count, pos, err)) return false;
+    buffers.external_next = pos + count;
+    if (!stage_lb_) output = {buffers.R_host, elements};
+    return true;
+}
+
+void Prefill::release_external_lm() {
+    if (!impl_ || !impl_->lm.external_end) return;
+    const core::OnDevice on_device(impl_->device);
+    if (impl_->lm.external_next == Impl::LmBufs::in_flight) cudaStreamSynchronize(impl_->copy);
+    lm_release();
+    impl_->lm.release_host();
+    impl_->lm.external_end = 0;
+    impl_->lm.external_next = Impl::LmBufs::unplanned;
+    lm_mid_ = false;
+}
+
 bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     Seg one;
     one.tokens = tokens;
@@ -11293,6 +11366,7 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
 // session (GDN / QSA / PLE state), and the layer's experts are staged ONCE for every sub-chunk of the super-chunk -
 // the streamed experts cost is shared by the prompts.  A single segment with no sessions given is exactly the usual run.
 bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
+    if (impl_ && impl_->lm.external_end) { err = "prefill: external super-chunk reserved"; return false; }
     err.clear();
     if (segs.empty()) { err = "prefill: no prompt"; return false; }
 #if defined(STRATA_GPU_METAL)
@@ -12302,6 +12376,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             ++cnt[(size_t) e];
         }
         if (on_routes) on_routes(l, ids_h, rows);
+        LmLayer trace{l, pos0 + supers[(size_t) lm_flow_sci].front().c0, S, lb.r_dev, {}, {}, {}};
+        if (on_lm_layer) {
+            trace.ids.assign(ids_h, ids_h + rows);
+            trace.weights.assign(w_h, w_h + rows);
+        }
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
 #if defined(STRATA_HAVE_Q4S)
@@ -12418,7 +12497,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const bool need_grp = q4s_l || fz_l || group_lm;
         const int want_stage = q4s_l ? std::max(stage_grp(), 128)
                                      : (need_grp ? std::max(stage_grp(), 64) : std::max(STAGE, 32));
-        const int stage_n = m.ring > 0 ? std::min(m.ring, want_stage) : (need_grp ? STAGE_GRP : STAGE);
+        const int slots = lm_stage_slots(m.ring, m.ring_room_at, (fz_l || group_lm) ? MMQ_GROUP : 1);
+        const int stage_n = slots > 0 ? std::min(slots, want_stage) : (need_grp ? STAGE_GRP : STAGE);
         const int max_grp_exps = q4s_l ? kQ4sLmGroupMax : MMQ_GROUP;
         const int max_grp_staged = q4s_l ? std::max<int>(1, std::min<int>(kQ4sLmGroupMax, stage_n / 2)) : MMQ_GROUP;
         struct Entry { int32_t e, r0, nr; };
@@ -12523,15 +12603,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             const size_t bb = expert_blob_bytes(l, e);
             m.pp_tracker.note_stg_slot(sl);
             if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+            cudaError_t uploaded;
             if (pinned) {
-                cudaMemcpyAsync(m.stage_dev[sl], b, bb, cudaMemcpyHostToDevice, m.copy);
+                uploaded = cudaMemcpyAsync(m.stage_dev[sl], b, bb, cudaMemcpyHostToDevice, m.copy);
                 ++stats_.experts_dma;
             } else {
                 m.stager->pass(job_of[u]);   // the prefetched jobs below it the routing skipped get no DMA
                 const uint8_t* hb = m.stager->wait(job_of[u]);
-                cudaMemcpyAsync(m.stage_dev[sl], hb, bb, cudaMemcpyHostToDevice, m.copy);
+                uploaded = cudaMemcpyAsync(m.stage_dev[sl], hb, bb, cudaMemcpyHostToDevice, m.copy);
                 m.stager->issued_one(job_of[u], m.copy);
             }
+            if (uploaded != cudaSuccess) { err = cudaGetErrorString(uploaded); return false; }
             cudaEventRecord(m.copied[sl], m.copy);
             m.stage_live[sl] = true;
             stage_of[u] = sl;
@@ -12539,6 +12621,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             ++stats_.experts_streamed;
             ++lm_streamed;
             lm_bytes += (uint64_t) bb;
+            if (on_lm_layer) trace.uploads.emplace_back(e, bb);
             return true;
         };
         const size_t mmq_gub = (fp16_l || q4s_l) ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N);
@@ -12596,6 +12679,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     ++staged;
                 }
                 if (stage_of[u] < 0) {
+                    if (!resident(e)) { err = "prefill (layer-major): routed expert has no staging slot"; return false; }
                     blob_dev = m.cache->device_slot(m.host_res[(size_t) l * NEr + e]);
                     ++stats_.experts_resident;
                     ++lm_resident;
@@ -12808,6 +12892,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             core::progress_beat();
         }
         ms_experts += ms_since(th0);
+        if (on_lm_layer) on_lm_layer(std::move(trace));
         // STRATA_LM_FLOW=<path|1>: one JSON line per layer and super-chunk after its expert pass.  This is the only
         // per-layer traffic record of the layer-major walk (lm_prepare declines STRATA_PREFILL_DUMP_R_ALL).  The
         // sets are the routed experts of each sub-chunk (tsub rows) and of the whole super-chunk (union).
@@ -12893,11 +12978,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             auto r_buf = [&](int64_t c) { return (c & 1) ? lb.R2 : R_chunk; };
             auto issue_up = [&](int64_t c) {
                 const int64_t TT = subs[(size_t) c].T;
-                cudaMemcpyAsync(r_buf(c), lb.R_host + (size_t) subs[(size_t) c].t0 * D, (size_t) TT * D * 4, cudaMemcpyHostToDevice,
-                                m.copy);
-                cudaEventRecord(lb.ev_in[c & 1], m.copy);
+                if (cudaMemcpyAsync(r_buf(c), lb.R_host + (size_t) subs[(size_t) c].t0 * D, (size_t) TT * D * 4,
+                                    cudaMemcpyHostToDevice, m.copy) != cudaSuccess ||
+                    cudaEventRecord(lb.ev_in[c & 1], m.copy) != cudaSuccess) {
+                    err = "prefill (layer-major): residual upload failed";
+                    return false;
+                }
+                return true;
             };
-            if (!lb.r_dev && l > 0) issue_up(0);
+            if (!lb.r_dev && l > 0 && !issue_up(0)) return false;
             int64_t qsa_index = 0, gdn_index = 0;
             for (int64_t i = 0; i < std::min(l, L); ++i) (core::is_qsa_layer(g, i) ? qsa_index : gdn_index) += 1;
             const int64_t qsa_index0 = qsa_index, gdn_index0 = gdn_index;
@@ -12918,7 +13007,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 m.R = lb.r_dev ? lb.R + t0 * D : r_buf(c);
                 if (!lb.r_dev) {
                     if (l > 0) {
-                        if (c + 1 < nc) issue_up(c + 1);
+                        if (c + 1 < nc && !issue_up(c + 1)) return false;
                         cudaStreamWaitEvent(cs, lb.ev_in[c & 1], 0);
                     } else {
                         cudaStreamWaitEvent(cs, lb.ev_out[c & 1], 0);   // its last download (sub-chunk c - 2) is done
@@ -12988,7 +13077,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
 #endif
                 }
-                if (l == LE && next_ != nullptr) {
+                if (l == LE && (next_ || (lb.external_end && LB == 0))) {
                     // ---- a layer split: this sub-chunk's rows into the next stage's R_host (on the copy stream, as
                     // the per-layer download) once the next stage has finished the previous super-chunk
                     stats_.tokens += T;
@@ -12996,7 +13085,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (c == 0 && next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
                     cudaEventRecord(lb.ev_done[c & 1], cs);
                     cudaStreamWaitEvent(m.copy, lb.ev_done[c & 1], 0);
-                    if (cudaMemcpyAsync(next_->impl_->lm.R_host + (size_t) t0 * D, m.R, (size_t) T * D * 4,
+                    float* destination = next_ ? next_->impl_->lm.R_host : lb.R_host;
+                    if (cudaMemcpyAsync(destination + (size_t) t0 * D, m.R, (size_t) T * D * 4,
                                         cudaMemcpyDeviceToHost, m.copy) != cudaSuccess) {
                         err = "prefill (layer-major): the layer split's hand-off failed";
                         return false;
@@ -13033,6 +13123,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         }
                     }
                     continue;
+                }
+                if (l == observe_before_layer && on_layer_rows) {
+                    const auto status = cudaStreamSynchronize(cs);
+                    if (status != cudaSuccess) { err = cudaGetErrorString(status); return false; }
+                    if (!on_layer_rows(m.R, T, p0, err)) return false;
                 }
                 const core::LayerView v(*m.wt, l);
                 if (l == 1 && ple_on && !ple_land(gi, T)) return false;
@@ -13663,6 +13758,7 @@ bool Prefill::reserve_uploads(int64_t T) {
 }
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, bool allow_cached_images) {
+    if (impl_ && impl_->lm.external_end) { err = "prefill: external super-chunk reserved"; return false; }
     // A caller lends the external input for one invocation only, including early failures.
     struct ExternalInput {
         Prefill& p;

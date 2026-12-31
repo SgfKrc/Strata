@@ -23,7 +23,10 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <span>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace strata::core { class PeerExperts; }
 namespace strata::kernels::cpu { class ExpertPool; }
@@ -287,7 +290,7 @@ public:
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
     /// Diagnostic only. Unlike a drafter tap this observes all FP32 streams at a chosen
-    /// chunk-major layer input, including any handoff upload. Same lifetime as on_chunk.
+    /// layer input, including any handoff upload. Same lifetime as on_chunk.
     int64_t observe_before_layer = -1;
     decltype(on_chunk) on_layer_rows;
     /// DFlash2 prompt taps (CUDA / HIP, single stage): before `run`, ask for the completed output of each layer in `layers` (zero-based; the
@@ -351,6 +354,21 @@ public:
     /// `next` must stay null.  Set before `init`.  Only the chunk-major path is supported.
     using ExternalHandoff = std::function<bool(const float* rows, int64_t count, int64_t pos0, std::string& err)>;
     void set_external_handoff(ExternalHandoff fn) { ext_handoff_ = std::move(fn); }
+
+    struct LmLayer {
+        int64_t layer, pos, capacity;
+        bool device_rows;
+        std::vector<int32_t> ids;
+        std::vector<float> weights;
+        std::vector<std::pair<int32_t, size_t>> uploads;
+    };
+    std::function<void(LmLayer&&)> on_lm_layer;
+    enum class LmPinFault { None, Tables, Rows };
+    int64_t prepare_external_lm(int64_t rows, int64_t cap, std::string& why, LmPinFault fault = LmPinFault::None);
+    bool agree_external_lm(int64_t rows, int64_t cut, int64_t chunk, int64_t cap, std::string& err);
+    bool run_external_lm(std::span<const int64_t> tokens, int64_t pos, std::span<const float> input,
+                         std::span<const float>& output, std::string& err);
+    void release_external_lm();
 
     /// K-Strata P1.2: a stage that starts after layer 0 with no previous Prefill object takes each chunk's rows
     /// from this host buffer (`set_external_rows` before every run; the buffer must stay alive for the run).  A
@@ -465,7 +483,7 @@ private:
     // Layer-major prefill: the super-chunk's buffers for an n-token prompt (its size, 0 = not this prompt: `why`),
     // the run, and the buffers given back after it.  `cap` (> 0): at most that many tokens (a layer split's stages
     // share one size); lm_prepare_chain sizes every stage of a split.
-    int64_t lm_prepare(int64_t n, std::string& why, bool has_img, int64_t cap = 0);
+    int64_t lm_prepare(int64_t n, std::string& why, bool has_img, int64_t cap = 0, LmPinFault fault = LmPinFault::None);
     int64_t lm_prepare_chain(int64_t n, std::string& why, bool has_img);
     void lm_release_chain();
     bool run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);

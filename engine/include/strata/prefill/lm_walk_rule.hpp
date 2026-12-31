@@ -15,6 +15,17 @@
 
 namespace strata::prefill {
 
+inline int lm_stage_slots(int ring, int allocated, int group) {
+    return ring < group ? std::min(allocated, 2 * group) : ring;
+}
+
+inline int64_t lm_even_size(int64_t rows, int64_t chunk, int64_t cap) {
+    if (rows <= 0 || chunk <= 0 || cap <= 0) return 0;
+    const int64_t blocks = 1 + (rows - 1) / cap;
+    const int64_t chunks = 1 + (rows - 1) / blocks / chunk;
+    return chunks > cap / chunk ? cap : chunks * chunk;
+}
+
 /// the experts per layer the walk loops over: the model's, capped at the compiled shape's (the tables are sized for that many at most)
 inline int32_t lm_expert_count(int64_t model_n_expert, int64_t compiled_n_expert) {
     return (int32_t) std::max<int64_t>(0, std::min(model_n_expert, compiled_n_expert));

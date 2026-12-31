@@ -6,12 +6,33 @@
 #include "strata/prefill/lm_walk_rule.hpp"
 
 using strata::prefill::lm_expert_count;
+using strata::prefill::lm_even_size;
+using strata::prefill::lm_stage_slots;
 using strata::prefill::lm_streamed_experts;
 
 static int failed = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++failed; } } while (0)
 
 int main() {
+    CHECK(lm_stage_slots(8, 32, 16) == 32);
+    CHECK(lm_stage_slots(8, 16, 16) == 16);
+    CHECK(lm_stage_slots(8, 32, 1) == 8);
+    CHECK(lm_stage_slots(96, 96, 16) == 96);
+    CHECK(lm_stage_slots(128, 96, 16) == 128);
+    CHECK(lm_even_size(17, 4, 0) == 0);
+    CHECK(lm_even_size(0, 4, 8) == 0);
+    CHECK(lm_even_size(8, 0, 8) == 0);
+    CHECK(lm_even_size(4, 4, 4) == 4);
+    CHECK(lm_even_size(9, 4, 8) == 8);
+    CHECK(lm_even_size(17, 4, 16) == 12);
+    CHECK(lm_even_size(32768, 512, 28672) == 16384);
+    for (int64_t cap : {4, 8, 12, 16}) {
+        for (int64_t rows = 1; rows <= 128; ++rows) {
+            const auto size = lm_even_size(rows, 4, cap);
+            CHECK(size > 0 && size <= cap && size % 4 == 0);
+            CHECK((rows - 1) / size == (rows - 1) / cap);
+        }
+    }
     // the count: the model's, never above the compiled one
     CHECK(lm_expert_count(256, 512) == 256);   // GSQ-RCO Coder on the default (flash_next) geometry
     CHECK(lm_expert_count(512, 512) == 512);   // Flash-Next: as before

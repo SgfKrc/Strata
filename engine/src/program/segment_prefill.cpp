@@ -1,6 +1,7 @@
 // K-Strata P1.2. Default: dump one ordinary prefill. --check: compare whole,
 // native split and external handoff in sequence. --windows checks linear commits.
 #include "segment_probe.hpp"
+#include "segment_layer_major.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/native_head.hpp"
@@ -38,6 +39,7 @@ struct Options {
     bool windows = false;
     bool serve = false;
     service::Options service;
+    parity::LayerCheck layer;
     std::string session, scenario;
     int port = -1;
 };
@@ -45,7 +47,8 @@ struct Options {
 void usage() {
     std::fprintf(stderr, "usage: segment_prefill_probe --pack DIR --native-dense-gguf FILE --ple-gguf FILE "
                          "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N] "
-                         "[--check | --windows | --loopback PORT --session HEX32 [--recover SCENARIO | "
+                         "[--check [--super N [--tail-super N] [--allow-fallback] [--fail-tail-pin tables|rows]] "
+                         "| --windows | --loopback PORT --session HEX32 [--recover SCENARIO | "
                          "--serve [--eos-ids IDS] [--defer-state-checks] [--fast-snapshot-crc] "
                          "[--reuse-checkpoint] [--snapshot-views] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
@@ -58,6 +61,7 @@ Options parse(int argc, char** argv) {
         const std::string_view key = argv[i];
         if (key == "--help" || key == "-h") { usage(); std::exit(0); }
         if (key == "--check") { o.check = true; continue; }
+        if (key == "--allow-fallback") { o.layer.fallback = true; continue; }
         if (key == "--windows") { o.windows = true; continue; }
         if (key == "--serve") { o.serve = true; continue; }
         if (key == "--defer-state-checks") { o.service.defer_checks = true; continue; }
@@ -71,7 +75,15 @@ Options parse(int argc, char** argv) {
         else if (key == "--ple-gguf") o.base.ple_gguf = value;
         else if (key == "--device") o.base.device = number<int>(value);
         else if (key == "--chunk") o.chunk = number<int64_t>(value);
-        else if (key == "--cut") o.cut = number<int64_t>(value);
+        else if (key == "--super" || key == "--tail-super") {
+            auto& cap = key == "--super" ? o.layer.head_cap : o.layer.tail_cap;
+            cap = number<int64_t>(value);
+            if (!cap) throw std::invalid_argument("empty super-chunk");
+        } else if (key == "--fail-tail-pin") {
+            if (std::string_view(value) == "tables") o.layer.fault = Prefill::LmPinFault::Tables;
+            else if (std::string_view(value) == "rows") o.layer.fault = Prefill::LmPinFault::Rows;
+            else throw std::invalid_argument("unknown pinned allocation fault");
+        } else if (key == "--cut") o.cut = number<int64_t>(value);
         else if (key == "--loopback") o.port = number<uint16_t>(value);
         else if (key == "--session") o.session = value;
         else if (key == "--recover") o.scenario = value;
@@ -86,6 +98,12 @@ Options parse(int argc, char** argv) {
             auto& dest = key == "--tokens" ? o.ids : o.service.eos;
             dest.insert(dest.end(), ids.begin(), ids.end());
         } else throw std::invalid_argument("unknown argument " + std::string(key));
+    }
+    if (o.layer.head_cap || o.layer.tail_cap || o.layer.fallback || o.layer.fault != Prefill::LmPinFault::None) {
+        if (!o.layer.tail_cap) o.layer.tail_cap = o.layer.head_cap;
+        for (auto cap : {o.layer.head_cap, o.layer.tail_cap})
+            if (!o.check || !cap || o.chunk <= 0 || cap > o.base.max_context || cap % o.chunk)
+                throw std::invalid_argument("layer check needs --check --super and whole chunks within context");
     }
     if (!o.serve && (!o.service.eos.empty() || o.service.defer_checks || o.service.fast_snapshot_crc ||
                      o.service.reuse_checkpoint || o.service.snapshot_views || o.service.fault != service::Fault::None))
@@ -239,7 +257,7 @@ bool check_close(LayerSegment& drop, LayerSegment& keep, std::string& err) {
     return true;
 }
 
-bool run(const Options& o, Path path, Result& out, std::string& err) {
+bool run(Options& o, Path path, Result& out, std::string& err) {
     const int64_t n = (int64_t) o.ids.size();
     const bool split = path != Path::Whole;
     LayerSegment head, tail;
@@ -254,44 +272,84 @@ bool run(const Options& o, Path path, Result& out, std::string& err) {
     if (split && (head.experts() == tail.experts() || head.experts()->blob(o.cut, 0) ||
                   tail.experts()->blob(o.cut - 1, 0))) return fail(err, "expert ownership violation");
     {
+        auto& layer = o.layer;
+        parity::LayerCheck::Trace trace, tail_trace;
+        std::vector<std::vector<int32_t>> routes;
         Prefill first, second;
         auto& last = split ? second : first;
         first.set_stage(0, head.layer_end(), path == Path::Native ? &second : nullptr);
         if (split) second.set_stage(o.cut, -1, nullptr);
-        if (path == Path::External) {
-            first.set_external_handoff([&](const float* rows, int64_t count, int64_t pos, std::string& e) {
-                if (pos != out.output.next || count <= 0 || count != std::min(o.chunk, n - pos))
-                    return fail(e, "non-contiguous external handoff");
-                second.set_external_rows(rows, n <= o.chunk);
-                return second.run(o.ids.data() + pos, count, pos, e);
-            });
-        }
+        Prefill::ExternalHandoff ordinary = [&](const float* rows, int64_t count, int64_t pos, std::string& e) {
+            if (pos != out.output.next || count <= 0 || count != std::min(o.chunk, n - pos))
+                return fail(e, "non-contiguous external handoff");
+            second.set_external_rows(rows, n <= o.chunk);
+            return second.run(o.ids.data() + pos, count, pos, e);
+        };
+        if (path == Path::External) first.set_external_handoff(ordinary);
         auto init = [&](Prefill& p, LayerSegment& s) {
             return p.init(s.weights(), s.geometry(), s.session(), s.experts(), nullptr, nullptr, o.chunk, s.stream(), err);
         };
         if (!init(first, head) || (split && !init(second, tail))) return false;
-        last.on_chunk = record(out.output);
+        if (layer.head_cap && path == Path::External) {
+            first.set_external_handoff([](const float*, int64_t, int64_t, std::string& e) {
+                return fail(e, "unexpected ordinary handoff during the external layer walk");
+            });
+            if (!layer.prepare(first, second, n, o.cut, o.chunk, err)) return false;
+            if (!layer.size) first.set_external_handoff(ordinary);
+        }
+        if (layer.size) {
+            first.on_lm_layer = [&](auto&& item) { trace.push_back(std::move(item)); };
+            if (split) second.on_lm_layer = [&](auto&& item) { tail_trace.push_back(std::move(item)); };
+        } else if (layer.head_cap) {
+            routes.resize(head.geometry().n_layers);
+            first.on_routes = [&](int64_t source, const int32_t* ids, int64_t count) {
+                auto& dest = routes.at(source);
+                dest.insert(dest.end(), ids, ids + count);
+            };
+            if (split) second.on_routes = first.on_routes;
+        }
+        last.on_chunk = [&, copy = record(out.output)](const float* data, int64_t count, int64_t pos, std::string& e) {
+            if (layer.size) {
+                const bool middle = pos + count < n && (pos + count) % layer.size;
+                if (middle != last.layer_major_mid()) return fail(e, "wrong layer-major checkpoint boundary");
+            }
+            return copy(data, count, pos, e);
+        };
         if (o.check) {
             last.observe_before_layer = o.cut;
             last.on_layer_rows = record(out.boundary);
         }
         // Only the external path re-enters the head at nonzero positions. Keep the
         // original single/multi-chunk property identical across all three paths.
-        const int64_t step = o.check && path == Path::External ? o.chunk : n;
-        for (int64_t pos = 0; pos < n; pos += step) {
-            const auto count = std::min(step, n - pos);
-            first.force_chunk(o.chunk, n <= o.chunk, false);
-            if (!first.run(o.ids.data() + pos, count, pos, err)) return false;
-            if (out.output.next != pos + count || (o.check && out.boundary.next != pos + count))
-                return fail(err, "incomplete chunk at " + std::to_string(pos));
+        if (layer.size && path == Path::External) {
+            if (!layer.walk(first, second, head, tail, o.ids, out, err)) return false;
+        } else {
+            const int64_t step = o.check && path == Path::External ? o.chunk : n;
+            for (int64_t pos = 0; pos < n; pos += step) {
+                const auto count = std::min(step, n - pos);
+                if (!layer.size) first.force_chunk(o.chunk, n <= o.chunk, false);
+                if (!first.run(o.ids.data() + pos, count, pos, err)) return false;
+                if (out.output.next != pos + count || (o.check && out.boundary.next != pos + count))
+                    return fail(err, "incomplete chunk at " + std::to_string(pos));
+            }
         }
         if (cudaDeviceSynchronize() != cudaSuccess) return fail(err, "prefill sync failed");
         auto actual = [&](const Prefill& p) {
             const auto& s = p.stats();
-            return s.chunk_major_rows == n && s.tokens == n && s.chunks == (n + o.chunk - 1) / o.chunk &&
-                   !s.experts_cpu && !s.experts_resident;
+            return s.chunk_major_rows == (layer.size ? 0 : n) && s.tokens == n && s.chunks == (n + o.chunk - 1) / o.chunk &&
+                   !s.experts_cpu && !s.experts_resident && (!layer.size || !s.experts_dma);
         };
         if (!actual(first) || !actual(last)) return fail(err, "unexpected prefill mode, rows or expert placement");
+        if (layer.size) {
+            trace.insert(trace.end(), std::make_move_iterator(tail_trace.begin()), std::make_move_iterator(tail_trace.end()));
+            const auto streamed = first.stats().experts_streamed + (split ? second.stats().experts_streamed : 0);
+            if (!layer.check(trace, path, n, streamed, err)) return false;
+        } else if (layer.head_cap) {
+            for (const auto& ids : routes)
+                if ((int64_t) ids.size() != n * head.geometry().n_expert_used) return fail(err, "fallback routing incomplete");
+            if (path == Path::External) layer.chunk_routes = std::move(routes);
+            else if (routes != layer.chunk_routes) return fail(err, "fallback routing mismatch");
+        }
     }
     if (!out.complete(err)) return false;
     if (!o.check) return true;
@@ -314,22 +372,30 @@ bool run(const Options& o, Path path, Result& out, std::string& err) {
     return true;
 }
 
-void fixed_settings() {
-    for (auto key : {"STRATA_PREFILL_LAYER_MAJOR", "STRATA_PREFILL_CPU_SHARE", "STRATA_PF_R16",
-                     "STRATA_CKPT_ASYNC", "STRATA_ROPE_TABLE", "STRATA_KVA"}) {
+void fixed_settings(const parity::LayerCheck& layer) {
+    auto set = [](const char* key, const char* value) {
 #if defined(_WIN32)
-        const int rc = _putenv_s(key, "0");
+        const int rc = _putenv_s(key, value);
 #else
-        const int rc = setenv(key, "0", 1);
+        const int rc = setenv(key, value, 1);
 #endif
         if (rc != 0) throw std::runtime_error(std::string("cannot set ") + key);
+    };
+    for (auto key : {"STRATA_PREFILL_CPU_SHARE", "STRATA_PF_R16", "STRATA_CKPT_ASYNC", "STRATA_ROPE_TABLE", "STRATA_KVA"})
+        set(key, "0");
+    set("STRATA_PREFILL_LAYER_MAJOR", layer.head_cap ? "1" : "0");
+    if (layer.head_cap) {
+        set("STRATA_PREFILL_LM_TOKENS", std::to_string(std::min(layer.head_cap, layer.tail_cap)).c_str());
+        set("STRATA_PREFILL_LM_EVEN", "1");
+        set("STRATA_PREFILL_LM_FORCE", "0");
+        set("STRATA_LM_PREFETCH", "0");
     }
 }
 }  // namespace
 
 int main(int argc, char** argv) try {
-    const auto o = parse(argc, argv);
-    fixed_settings();
+    auto o = parse(argc, argv);
+    fixed_settings(o.layer);
     if (o.port >= 0) {
         parity::loopback(o.base, o.cut, o.ids, o.chunk, o.session, (uint16_t) o.port, o.scenario, o.service);
         return 0;
@@ -349,10 +415,10 @@ int main(int argc, char** argv) try {
         }
         return result;
     };
-    auto result = execute(o.check || !o.cut ? Path::Whole : Path::External);
+    auto result = execute(!o.layer.head_cap && (o.check || !o.cut) ? Path::Whole : Path::External);
     if (o.check) {
         execute(Path::Native, &result);
-        execute(Path::External, &result);
+        execute(o.layer.head_cap ? Path::Whole : Path::External, &result);
     }
     const auto& data = result.output.data;
     if (!o.dump.empty()) {
@@ -362,11 +428,13 @@ int main(int argc, char** argv) try {
         if (!file) throw std::runtime_error("cannot write " + o.dump);
     }
     std::printf("{\"event\":\"prefill\",\"ok\":true,\"cut\":%lld,\"chunk\":%lld,\"n\":%lld,\"hlen\":%llu,"
-                "\"mode\":\"chunk_major\",\"checked\":%s,\"chunks\":%lld,\"layers\":%lld",
+                "\"mode\":\"%s\",\"checked\":%s,\"chunks\":%lld,\"layers\":%lld",
                 (long long) o.cut, (long long) o.chunk, (long long) n, (unsigned long long) checksum(data),
+                o.layer.size ? "layer_major" : "chunk_major",
                 o.check ? "true" : "false", (long long) ((n + o.chunk - 1) / o.chunk), (long long) g.n_layers);
     if (o.check) std::printf(",\"boundary_rows\":%lld,\"state_tensors\":%zu,\"vocab\":%zu,\"greedy\":%lld",
                              (long long) result.boundary.next, result.state.size(), result.logits.size(), (long long) result.greedy);
+    if (o.layer.head_cap) o.layer.report();
     std::puts("}");
     return 0;
 } catch (const std::invalid_argument& e) {
