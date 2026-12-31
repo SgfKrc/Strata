@@ -1,14 +1,13 @@
 // The loopback probes and the single-sequence service share one transport and executor.
 #include "segment_tcp.hpp"
 #include "segment_probe.hpp"
+#include "segment_crc.hpp"
 #include "strata/artifact/gguf_split.hpp"
-#include "strata/core/conversation_file.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/program/segment_window.hpp"
 
 #include <charconv>
-#include <chrono>
 #include <iostream>
 #include <optional>
 
@@ -18,18 +17,7 @@ using namespace wire;
 using Tokens = std::vector<int32_t>;
 using History = std::vector<int64_t>;
 using prefill::Prefill;
-using Clock = std::chrono::steady_clock;
 
-uint64_t elapsed_ns(Clock::time_point start) {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
-}
-
-// Compare head tensors on the measurement channel. No KV, checkpoints or
-// reference logits enter the activation stream.
-void observe(core::SessionIdentityBuilder& digest, const Tensor& t) {
-    digest.i64("layer", t.layer);
-    digest.bytes(t.name, t.bytes.data(), t.bytes.size());
-}
 uint64_t prefix(const History& history) {
     return core::session_hash64(history.data(), history.size() * sizeof(int64_t), 0);
 }
@@ -37,12 +25,34 @@ void check(bool ok, const std::string& err) {
     if (!ok) throw std::runtime_error(err);
 }
 
-uint32_t checksum(const core::ConversationCheckpoint& saved) {
+auto checkpoint_fields(const core::ConversationCheckpoint& saved) {
+    return std::array{&saved.gdn, &saved.ple, &saved.tails, &saved.dead, &saved.block_pos};
+}
+
+auto checkpoint_storage(const core::ConversationCheckpoint& saved) {
+    const auto fields = checkpoint_fields(saved);
+    std::array<uintptr_t, fields.size()> addresses{};
+    std::transform(fields.begin(), fields.end(), addresses.begin(),
+                   [](const auto* field) { return reinterpret_cast<uintptr_t>(field->data()); });
+    return addresses;
+}
+
+uint32_t checksum(const core::ConversationCheckpoint& saved, decltype(&crc32c) update = crc32c,
+                  uint64_t* bytes = nullptr) {
     uint32_t crc = 0;
-    for (const auto* field : {&saved.gdn, &saved.ple, &saved.tails, &saved.dead, &saved.block_pos})
-        crc = crc32c(*field, crc);
+    for (const auto* field : checkpoint_fields(saved)) {
+        crc = update(*field, crc);
+        if (bytes) *bytes += field->size();
+    }
     return crc;
 }
+
+struct SnapshotStats {
+    unsigned count = 0, reuses = 0;
+    uint64_t copy_bytes = 0, view_bytes = 0;
+    uint64_t total_ns = 0, read_ns = 0, copy_ns = 0, hash_ns = 0, crc_ns = 0, crc_bytes = 0;
+    core::SessionIdentityBuilder trace{0};
+};
 
 struct Stage {
     std::string err;
@@ -56,7 +66,10 @@ struct Stage {
     uint64_t base_state = 0;
     uint32_t saved_crc = 0;
     unsigned commits = 0, chunks = 0, cancels = 0, timeouts = 0;
-    uint64_t state_checks = 0, state_check_ns = 0, snapshot_ns = 0, client_ack_ns = 0;
+    uint64_t state_checks = 0, state_check_ns = 0, client_ack_ns = 0;
+    SnapshotStats snapshot;
+    decltype(&crc32c) snapshot_crc = crc32c;
+    bool reuse_checkpoint = false, snapshot_views = false;
     std::optional<size_t> stop_pos;
     std::string scenario;
     bool serving = false, initialized = false;
@@ -65,29 +78,53 @@ struct Stage {
         check(window.resume(0, err) && segment.reset_session(err), err);
         history.clear();
         saved = {};
+        base_state = saved_crc = 0;
         commits = chunks = cancels = timeouts = 0;
-        state_checks = state_check_ns = snapshot_ns = client_ack_ns = 0;
+        state_checks = state_check_ns = client_ack_ns = 0;
+        snapshot = {};
         stop_pos.reset();
     }
 
-    uint64_t digest(core::ConversationCheckpoint* checkpoint = nullptr) {
+    uint64_t digest(bool before_window = false) {
         if (scenario.empty() && !serving) return 0;
         const auto started = Clock::now();
-        Result got(0, 1, 1, false);
-        check(capture(segment, history, got, err, checkpoint), err);
         core::SessionIdentityBuilder state(prefix(history));
-        for (const auto& tensor : got.state) observe(state, tensor);
+        SnapshotCapture target{saved, reuse_checkpoint, before_window && snapshot_views ? &state : nullptr};
+        const auto reading = Clock::now();
+        Result got(0, 1, 1, false);
+        check(capture(segment, history, got, err, before_window ? &target : nullptr), err);
+        const auto captured = Clock::now();
+        if (!target.direct) {
+            for (const auto& tensor : got.state) observe(state, tensor);
+        }
         const auto value = state.digest();
+        const auto hashed = Clock::now();
         ++state_checks;
-        state_check_ns += elapsed_ns(started);
+        state_check_ns += elapsed_ns(started, hashed);
+        if (before_window) {
+            snapshot.read_ns += elapsed_ns(reading, captured) - target.copy_ns - target.hash_ns;
+            snapshot.copy_ns += target.copy_ns;
+            snapshot.hash_ns += elapsed_ns(started, reading) + target.hash_ns + elapsed_ns(captured, hashed);
+            snapshot.copy_bytes += target.copy_bytes;
+            snapshot.view_bytes += target.view_bytes;
+        }
         return value;
     }
     void verify(const Tokens& ids, std::span<const float> input, std::span<int32_t> predictions) {
         if (!scenario.empty() || (serving && !segment.layer_begin())) {
+            require(window.idle(), "pending window owns checkpoint");
+            const auto previous = checkpoint_storage(saved);
             const auto started = Clock::now();
-            base_state = digest(&saved);
-            saved_crc = checksum(saved);
-            snapshot_ns += elapsed_ns(started);
+            base_state = digest(true);
+            const auto captured = Clock::now();
+            saved_crc = checksum(saved, snapshot_crc, &snapshot.crc_bytes);
+            const auto finished = Clock::now();
+            snapshot.crc_ns += elapsed_ns(captured, finished);
+            snapshot.total_ns += elapsed_ns(started, finished);
+            ++snapshot.count;
+            if (previous == checkpoint_storage(saved)) ++snapshot.reuses;
+            snapshot.trace.u64("state", base_state);
+            snapshot.trace.u64("crc", saved_crc);
         }
         check(window.verify(history.size(), ids, input, predictions, err), err);
     }
@@ -168,7 +205,16 @@ struct Stage {
                     (unsigned long long) state_checks, (unsigned long long) state_check_ns);
         if (finish) std::printf(",\"finish\":\"%s\",\"cursor\":%zu,\"client_ack_ns\":%llu",
                                 finish, cursor, (unsigned long long) client_ack_ns);
-        else std::printf(",\"cancels\":%u,\"snapshot_ns\":%llu", cancels, (unsigned long long) snapshot_ns);
+        else std::printf(",\"cancels\":%u,\"snapshots\":%u,\"snapshot_ns\":%llu,\"snapshot_read_ns\":%llu,"
+                         "\"snapshot_copy_ns\":%llu,\"snapshot_hash_ns\":%llu,\"snapshot_crc_ns\":%llu,"
+                         "\"snapshot_crc_bytes\":%llu,\"snapshot_trace\":\"%016llx\",\"snapshot_crc\":\"%s\","
+                         "\"snapshot_reuses\":%u,\"snapshot_copy_bytes\":%llu,\"snapshot_view_bytes\":%llu",
+                         cancels, snapshot.count, (unsigned long long) snapshot.total_ns,
+                         (unsigned long long) snapshot.read_ns, (unsigned long long) snapshot.copy_ns,
+                         (unsigned long long) snapshot.hash_ns, (unsigned long long) snapshot.crc_ns,
+                         (unsigned long long) snapshot.crc_bytes, (unsigned long long) snapshot.trace.digest(),
+                         snapshot_crc == crc32c ? "scalar" : "sse42", snapshot.reuses,
+                         (unsigned long long) snapshot.copy_bytes, (unsigned long long) snapshot.view_bytes);
         std::puts("}");
         require(std::fflush(stdout) == 0, "service output failed");
     }
@@ -632,6 +678,11 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
     Stage stage;
     stage.scenario = scenario;
     stage.serving = serving;
+    if (!port) {
+        stage.snapshot_crc = service::snapshot_crc(options.fast_snapshot_crc);
+        stage.reuse_checkpoint = options.reuse_checkpoint;
+        stage.snapshot_views = options.snapshot_views;
+    }
     p.model = stage.open(base, cut, !port);
     if (serving) serve(stage, p, ch, session, options, !port);
     else if (port) coordinator(stage, p, ch, session, prompt, rows, ref);

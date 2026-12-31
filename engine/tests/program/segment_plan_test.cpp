@@ -1,8 +1,8 @@
 // Segment planning and probe comparisons. No device, model or file I/O.
 #include "strata/program/segment.hpp"
 #include "strata/program/segment_wire.hpp"
-#include "../../src/program/segment_parity.hpp"
-#include "../../src/program/segment_service.hpp"
+#include "../../src/program/segment_crc.hpp"
+#include "../../src/program/segment_probe.hpp"
 
 #include <cstdio>
 #include <limits>
@@ -88,6 +88,41 @@ static void check_parity() {
     mismatch([](auto& r) { r.greedy++; }, "greedy ID");
 }
 
+static void check_snapshot_views() {
+    using strata::core::SessionIdentityBuilder;
+    strata::core::ConversationCheckpoint saved;
+    saved.gdn = {1, 2, 3, 4};
+    saved.tails = {10, 11};
+    SessionIdentityBuilder direct(42), owned(42);
+    parity::SnapshotCapture views{saved, true, &direct}, copies{saved, true, nullptr};
+    parity::Result streamed(0, 1, 1, false), retained(0, 1, 1, false);
+    auto capture = [&](parity::Result& out, parity::SnapshotCapture& target) {
+        parity::capture_field(out, &target, 2, "gdn", std::span(saved.gdn).subspan(1, 2));
+        const auto first = out.state.size();
+        out.state.push_back({3, "K", {5, 6}});
+        out.state.push_back({3, "V", {7, 8}});
+        out.state.push_back({3, "pooled", {9}});
+        target.observe_kv(std::span(out.state).subspan(first));
+        parity::capture_field(out, &target, 3, "tail", saved.tails);
+    };
+    capture(retained, copies);
+    capture(streamed, views);
+    expect(streamed.state.size() == 3 && streamed.state.front().name == "K" && streamed.state.back().name == "pooled",
+           "views retain only the materialized KV and pooled rows");
+    parity::Result reference(0, 1, 1, false);
+    parity::capture_field(reference, nullptr, 2, "gdn", saved.gdn);
+    saved.gdn[1] ^= 1;
+    saved.tails.clear();
+    streamed.state.clear();
+    for (const auto& tensor : retained.state) parity::observe(owned, tensor);
+    expect(reference.state.size() == 1 && reference.state.front().bytes[1] == 2 && retained.state.size() == 5 &&
+           retained.state.front().bytes[0] == 2 && retained.state.back().bytes.size() == 2,
+           "parity keeps independent copies");
+    expect(direct.digest() == owned.digest(), "views consume checkpoint and live KV in source order");
+    expect(views.copy_bytes == 0 && views.copy_ns == 0 && views.view_bytes == 4 &&
+           copies.copy_bytes == 4 && copies.view_bytes == 0, "exclude KV from checkpoint copy accounting");
+}
+
 static void check_windows() {
     using strata::program::WindowCursor;
     using strata::program::greedy_keep;
@@ -102,10 +137,10 @@ static void check_windows() {
         expect(!c.commit(5, 1, ok, err) && !c.verify(4, t, 8, 13, ok, err) &&
                !c.verify(5, 0, 8, 13, ok, err) && !c.verify(5, 9, 8, 14, ok, err) &&
                !c.verify(5, t, 8, 4 + t, ok, err), "reject before launch");
-        expect(c.verify(5, t, 8, 13, ok, err) && c.pending(), "one window pending");
+        expect(c.verify(5, t, 8, 13, ok, err) && c.pending() && !c.idle(), "pending window owns checkpoint");
         expect(!c.verify(5, t, 8, 13, ok, err) && !c.commit(4, k, ok, err) &&
                !c.commit(5, 0, ok, err) && !c.commit(5, t + 1, ok, err), "protect pending graph inputs");
-        expect(c.commit(5, k, ok, err) && !c.pending() && c.position() == 5 + k &&
+        expect(c.commit(5, k, ok, err) && c.idle() && !c.pending() && c.position() == 5 + k &&
                !c.commit(5, k, ok, err) && calls == 2, "advance only once");
     }
     auto ok = [] { return true; };
@@ -118,7 +153,7 @@ static void check_windows() {
     expect(!cancel.cancel(ok, err) && cancel.verify(3, 2, 2, 5, ok, err) && cancel.cancel(ok, err) &&
            !cancel.commit(3, 1, ok, err) && cancel.position() == 3 && cancel.verify(3, 1, 1, 5, ok, err),
            "cancel drops the pending graph without advancing");
-    expect(!cancel.cancel(bad, err) && !cancel.cancel(ok, err) && !cancel.verify(3, 1, 1, 5, ok, err),
+    expect(!cancel.cancel(bad, err) && !cancel.idle() && !cancel.cancel(ok, err) && !cancel.verify(3, 1, 1, 5, ok, err),
            "failed checkpoint restore quarantines cursor");
 }
 
@@ -129,6 +164,21 @@ static void check_wire() {
         expect(false, what);
     };
     expect(crc32c(Bytes{'1','2','3','4','5','6','7','8','9'}) == 0xe3069283u, "Castagnoli check vector");
+    const auto update = strata::program::service::snapshot_crc(true);
+    expect(strata::program::service::snapshot_crc(false) == crc32c, "default checkpoint CRC");
+    expect(update(Bytes{'1','2','3','4','5','6','7','8','9'}, 0) == 0xe3069283u, "checkpoint CRC vector");
+    Bytes image(65547);
+    for (size_t index = 0; index < image.size(); ++index) image[index] = uint8_t(index * 73 + index / 11);
+    const auto bytes = std::span<const uint8_t>(image).subspan(1);
+    const uint32_t seed = 0xed24326bu;
+    const auto expected = crc32c(bytes, seed);
+    for (size_t split = 0; split < 32; ++split) {
+        const auto first = bytes.first(split);
+        expect(update(first, seed) == crc32c(first, seed), "short unaligned checkpoint CRC");
+        expect(update(bytes.subspan(split), update(first, seed)) == expected, "incremental checkpoint CRC");
+    }
+    image[256] ^= 1;
+    expect(update(bytes, seed) != expected, "detect changed checkpoint byte");
     const Plan plan{45, 3, 32, 4, 5, 256, 8, 16};
     const Session id{1,2,3};
     Frame start{{id, 9, 1, 0, 0, Op::Hello}, hello(plan)};
@@ -316,6 +366,7 @@ int main() {
     check_windows();
     check_pages();
     check_parity();
+    check_snapshot_views();
     std::string err;
     std::vector<SegmentRange> r;
 

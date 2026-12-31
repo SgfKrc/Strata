@@ -15,6 +15,9 @@ enum class Fault { None, Retry, Closed };
 struct Options {
     std::vector<int64_t> eos;
     bool defer_checks = false;
+    bool fast_snapshot_crc = false;
+    bool reuse_checkpoint = false;
+    bool snapshot_views = false;
     Fault fault = Fault::None;
 };
 

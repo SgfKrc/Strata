@@ -46,7 +46,8 @@ void usage() {
     std::fprintf(stderr, "usage: segment_prefill_probe --pack DIR --native-dense-gguf FILE --ple-gguf FILE "
                          "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N] "
                          "[--check | --windows | --loopback PORT --session HEX32 [--recover SCENARIO | "
-                         "--serve [--eos-ids IDS] [--defer-state-checks] [--service-fault retry|closed]]] "
+                         "--serve [--eos-ids IDS] [--defer-state-checks] [--fast-snapshot-crc] "
+                         "[--reuse-checkpoint] [--snapshot-views] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
 }
 
@@ -60,6 +61,9 @@ Options parse(int argc, char** argv) {
         if (key == "--windows") { o.windows = true; continue; }
         if (key == "--serve") { o.serve = true; continue; }
         if (key == "--defer-state-checks") { o.service.defer_checks = true; continue; }
+        if (key == "--fast-snapshot-crc") { o.service.fast_snapshot_crc = true; continue; }
+        if (key == "--reuse-checkpoint") { o.service.reuse_checkpoint = true; continue; }
+        if (key == "--snapshot-views") { o.service.snapshot_views = true; continue; }
         if (++i == argc) throw std::invalid_argument("missing option value");
         const char* value = argv[i];
         if (key == "--pack") o.base.pack = value;
@@ -83,7 +87,8 @@ Options parse(int argc, char** argv) {
             dest.insert(dest.end(), ids.begin(), ids.end());
         } else throw std::invalid_argument("unknown argument " + std::string(key));
     }
-    if (!o.serve && (!o.service.eos.empty() || o.service.defer_checks || o.service.fault != service::Fault::None))
+    if (!o.serve && (!o.service.eos.empty() || o.service.defer_checks || o.service.fast_snapshot_crc ||
+                     o.service.reuse_checkpoint || o.service.snapshot_views || o.service.fault != service::Fault::None))
         throw std::invalid_argument("service options require --serve");
     if (o.serve && (o.port < 0 || n >= 0 || !o.ids.empty() || !o.scenario.empty()))
         throw std::invalid_argument("--serve needs --loopback and reads GEN requests instead of probe cases");
@@ -133,22 +138,25 @@ RowObserver record(Rows& rows) {
 // The checkpoint packs by local ordinal. Re-key by actual source layer, excluding
 // the spare QSA of a GDN-only range and the unused PLE allocation on the tail.
 bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, std::string& err,
-             core::ConversationCheckpoint* checkpoint) {
+             SnapshotCapture* snapshot) {
     const auto& g = seg.geometry();
     const auto& ss = seg.session();
     const int64_t n = (int64_t) ids.size();
     core::ConversationStateSizes z;
-    core::ConversationCheckpoint cp;
+    core::ConversationCheckpoint scratch;
+    auto& cp = snapshot && snapshot->reuse ? snapshot->saved : scratch;
+    cp.dev_tag = 0;
+    cp.ids.clear();
     cp.ids.reserve(ids.size());
     for (auto id : ids) cp.ids.push_back(static_cast<int32_t>(id));
-    if (!core::conversation_session_sizes(g, ss, z, err) ||
-        !core::conversation_checkpoint_save(cp, ss, g, err)) return false;
-    core::conversation_checkpoint_join(cp.gdn.data());
-    if (!core::conversation_checkpoint_validate(cp, ss, g, err)) return false;
+    if (!core::conversation_session_sizes(g, ss, z, err)) return false;
+    const bool saved = core::conversation_checkpoint_save(cp, ss, g, err);
+    if (!core::conversation_checkpoint_join(cp.gdn.data())) return fail(err, "checkpoint copy failed");
+    if (!saved || !core::conversation_checkpoint_validate(cp, ss, g, err)) return false;
     size_t gi = 0, qi = 0;
     for (int64_t l = seg.layer_begin(); l < seg.layer_end(); ++l) {
         auto add = [&](const char* name, const uint8_t* p, size_t len) {
-            out.state.push_back({l, name, {p, p + len}});
+            capture_field(out, snapshot, l, name, {p, len});
         };
         if (l == 1) {
             if (!ss.ple.ready() || cp.ple.empty() || ss.ple_prev[0] != (n < 2 ? -1 : ids[n - 2]) ||
@@ -170,12 +178,14 @@ bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, st
         core::ConversationKv kv;
         if (n) {
             if (!core::conversation_kv_save(kv, st, g, n, true, err)) return false;
+            const auto first = out.state.size();
             for (const auto* pool : {&kv.k, &kv.v}) {
                 out.state.push_back({l, pool == &kv.k ? "K" : "V", {}});
                 if (!parity::live_kv(*pool, kv, n, out.state.back().bytes, err)) return false;
             }
             out.state.push_back({l, "pooled", std::vector<uint8_t>(kv.pooled.size())});
             if (!kv.pooled.read(out.state.back().bytes.data(), 0, kv.pooled.size())) return fail(err, "missing pooled rows");
+            if (snapshot) snapshot->observe_kv(std::span(out.state).subspan(first));
         }
         add("tail", cp.tails.data() + qi * z.tail, z.tail);
         add("dead", cp.dead.data() + qi * z.dead, z.dead);
@@ -183,7 +193,7 @@ bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, st
         ++qi;
     }
     if (gi != (size_t) ss.gdn_alloc) return fail(err, "unexpected GDN layer count");
-    if (checkpoint) *checkpoint = std::move(cp);
+    if (snapshot && !snapshot->reuse) snapshot->saved = std::move(scratch);
     return true;
 }
 
