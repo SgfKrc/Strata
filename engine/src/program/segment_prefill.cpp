@@ -47,6 +47,7 @@ struct Options {
     parity::LayerCheck layer;
     int64_t slots = 0;
     Ranking ranked;
+    parity::HostPlan host;
     parity::LayerCheck staged;
     CacheStats baseline, head, tail;
     uint64_t control_ns = 0, cached_ns = 0;
@@ -60,7 +61,7 @@ void usage() {
                          "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N] "
                          "[--check [--expert-slots N --expert-profile PATH | "
                          "--super N [--tail-super N] [--allow-fallback] [--fail-tail-pin tables|rows]] "
-                         "| --windows [--expert-slots N --expert-profile PATH] "
+                         "| --windows [--expert-slots N --expert-profile PATH [--expert-ram-mib N] [--expert-loan]] "
                          "| --loopback PORT --session HEX32 [--recover SCENARIO | "
                          "--super N [--tail-super N] [--frame-bytes N] [--fragment-fault duplicate|missing|cancel|retry "
                          "| --recover clean|reconnect|cancel-first|cancel] | "
@@ -80,6 +81,7 @@ Options parse(int argc, char** argv) {
         if (key == "--check") { o.check = true; continue; }
         if (key == "--allow-fallback") { o.layer.fallback = true; continue; }
         if (key == "--windows") { o.windows = true; continue; }
+        if (key == "--expert-loan") { o.host.loan = true; continue; }
         if (key == "--serve") { o.serve = true; continue; }
         if (key == "--measure-prefill") { o.service.measure_prefill = true; continue; }
         if (key == "--time-service") { o.service.time_service = true; continue; }
@@ -97,6 +99,10 @@ Options parse(int argc, char** argv) {
         else if (key == "--expert-slots") {
             o.slots = number<int64_t>(value);
             if (!o.slots) throw std::invalid_argument("expected positive slots per segment");
+        } else if (key == "--expert-ram-mib") {
+            const auto mib = number<uint64_t>(value);
+            if (!mib || mib > (UINT64_MAX >> 20)) throw std::invalid_argument("invalid per-segment RAM budget");
+            o.host.budget = mib << 20;
         } else if (key == "--expert-profile") {
             profile = value;
             if (profile.empty()) throw std::invalid_argument("empty expert profile");
@@ -164,6 +170,8 @@ Options parse(int argc, char** argv) {
     std::string err;
     if (o.cut && !strata::program::plan_ranges(core::kCompiledGeometry.n_layers, {o.cut}, plan, err))
         throw std::invalid_argument(err);
+    if ((o.host.budget || o.host.loan) && (!o.windows || !o.slots))
+        throw std::invalid_argument("expert RAM and loans require cached --windows");
     if (o.slots || !profile.empty()) {
         const auto& geometry = core::kCompiledGeometry;
         if ((!o.check && !o.windows) || o.layer.head_cap || profile.empty() || !o.slots ||
@@ -181,6 +189,7 @@ Options parse(int argc, char** argv) {
             --left;
         }
         if (remaining[0] || remaining[1]) throw std::invalid_argument("not enough ranked experts in segment");
+        if (o.host.budget) o.host.ranked = std::move(ranked);
         o.staged.size = o.chunk;
     }
     if (network && !o.fragments.frame) o.fragments.frame = strata::program::wire::Plan::cap;
@@ -568,7 +577,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (o.windows) {
-        parity::check_windows(o.base, o.cut, o.ids, o.ranked, o.slots);
+        parity::check_windows(o.base, o.cut, o.ids, o.ranked, o.slots, o.host);
         return 0;
     }
     const auto& g = core::kCompiledGeometry;

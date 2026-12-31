@@ -97,8 +97,8 @@ void HandoffBuffer::close() {
     floats_per_row_ = 0;
 }
 
-// FileExpertSource needs the model-wide index to resolve shard offsets. Expose only
-// cache-less prefill reads and check the source layer before touching the mapping.
+// FileExpertSource needs the model-wide index to resolve shard offsets. Restrict both
+// reads and the optional host complement to this segment's original layer range.
 class SegmentExperts final : public core::ExpertSource {
 public:
     explicit SegmentExperts(SegmentRange range) : range_(range) {}
@@ -108,6 +108,27 @@ public:
         if (!files_.open(opts.pack, g.n_layers, g.n_expert, err)) return false;
         inputs_ = files_.model_inputs();
         return true;
+    }
+    bool prepare_ram(const core::ExpertCache& cache, std::span<const std::pair<int32_t, int32_t>> ranked,
+                     uint64_t budget, bool pin, std::string& err) {
+        if (!budget || budget == core::FileExpertSource::kResidentWhatFits || !cache.valid()) {
+            err = "segment: expected a bounded expert budget and a static cache";
+            return false;
+        }
+        std::vector<std::pair<int32_t, int32_t>> local;
+        for (const auto& pair : ranked) if (range_.contains(pair.first)) local.push_back(pair);
+        if (!files_.pin_cache_complement(cache, err, pin, {}, -1, 8ull << 30, budget, &local)) return false;
+        if (!files_.resident_bytes() || files_.resident_bytes() > budget) {
+            err = "segment: no usable expert complement within budget";
+            return false;
+        }
+        return true;
+    }
+    ExpertStorage storage() const {
+        return {files_.resident_bytes(), files_.pinned_bytes(), files_.locked_bytes(), files_.file_read_bytes(), files_.ram_reads()};
+    }
+    bool pinned(int64_t l, int64_t e) const override {
+        return range_.contains(l) && files_.pinned(l, e);
     }
     const uint8_t* blob(int64_t l, int64_t e) override {
         return range_.contains(l) ? files_.blob(l, e) : nullptr;
@@ -193,6 +214,20 @@ const core::WeightTable& LayerSegment::weights() const { return impl_->wt; }
 core::SessionState& LayerSegment::session() { return impl_->ss; }
 void* LayerSegment::stream() const { return (void*) impl_->stream; }
 core::ExpertSource* LayerSegment::experts() const { return impl_->experts.get(); }
+ExpertStorage LayerSegment::expert_storage() const {
+    return impl_->experts ? impl_->experts->storage() : ExpertStorage{};
+}
+bool LayerSegment::prepare_expert_ram(const core::ExpertCache& cache, std::span<const std::pair<int32_t, int32_t>> ranked,
+                                      uint64_t budget, bool pin, std::string& err) {
+    if (!is_open() || !impl_->experts) {
+        err = "segment: open the expert source before preparing RAM";
+        return false;
+    }
+    const core::OnDevice on_device(impl_->device);
+    if (!impl_->experts->prepare_ram(cache, ranked, budget, pin, err)) return false;
+    impl_->stats.host_pinned_bytes += expert_storage().pinned_bytes;
+    return true;
+}
 const core::NativeHead* LayerSegment::output_head() const {
     return is_open() && impl_->head.loaded() ? &impl_->head : nullptr;
 }

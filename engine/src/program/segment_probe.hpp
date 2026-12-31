@@ -16,6 +16,12 @@ enum class Path { Whole, Native, External };
 
 using Ranking = std::vector<std::pair<int32_t, int32_t>>;
 
+struct HostPlan {
+    uint64_t budget = 0;
+    Ranking ranked;
+    bool loan = false;
+};
+
 struct CacheStats {
     int64_t slots = 0, fills = 0, hits = 0, misses = 0;
     uint64_t fill_bytes = 0, fill_ns = 0, stream_bytes = 0;
@@ -98,7 +104,7 @@ wire::Session session_id(const std::string& hex);
 std::vector<Result> serial_reference(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt,
                                      int64_t chunk, Result* prefill = nullptr, LayerCheck* layer = nullptr);
 void check_windows(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt,
-                   const Ranking& ranked, int64_t slots);
+                   const Ranking& ranked, int64_t slots, const HostPlan& host);
 void loopback(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt, int64_t chunk,
               const std::string& session, uint16_t port, const std::string& scenario, const service::Options& options,
               LayerCheck* layer, uint32_t frame);

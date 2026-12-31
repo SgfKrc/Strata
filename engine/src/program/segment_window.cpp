@@ -24,8 +24,8 @@ SegmentWindow::SegmentWindow() = default;
 SegmentWindow::~SegmentWindow() = default;
 
 bool SegmentWindow::init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int64_t pos, std::string& err,
-                         const HandoffBuffer* native_input, const core::ExpertCache* cache) {
-    if (table_ || !seg.is_open() || !seg.experts() || pos < 0 || pos >= seg.session().max_cells ||
+                         const HandoffBuffer* native_input, const core::ExpertCache* cache, int64_t refills) {
+    if (table_ || !seg.is_open() || !seg.experts() || pos < 0 || pos >= seg.session().max_cells || (!cache && refills) ||
         (native_input && (!seg.layer_begin() || !native_input->valid() || native_input->rows() < seg.handoff().rows() ||
                           native_input->floats_per_row() != seg.handoff().floats_per_row()))) {
         err = "window: invalid segment, starting position or native handoff";
@@ -66,7 +66,8 @@ bool SegmentWindow::init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int6
                 ++mapped;
             }
         }
-        if (!cache->valid() || !mapped || mapped != cache->slots() || mapped != cache->fills()) {
+        if (!cache->valid() || !mapped || mapped != cache->slots() || refills < 0 || refills > mapped ||
+            mapped + refills != cache->fills()) {
             err = "window: expected a fully populated static cache for this segment";
             return false;
         }

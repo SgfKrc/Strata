@@ -11,6 +11,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::core {
@@ -18,6 +19,7 @@ struct ModelGeometry;
 class WeightTable;
 struct SessionState;
 class ExpertSource;
+class ExpertCache;
 class NativeHead;
 }  // namespace strata::core
 
@@ -217,10 +219,15 @@ struct SegmentStats {
     uint64_t embed_bytes = 0;           // NativeEmbed: mapped host memory, or VRAM when embed_in_vram
     bool embed_in_vram = false;
     uint64_t ple_workspace_bytes = 0;   // the PLE device buffers (embedding row + run scratch)
-    uint64_t host_pinned_bytes = 0;     // page-locked host memory this segment holds (handoff + a mapped embedding)
+    uint64_t host_pinned_bytes = 0;     // handoff, mapped embedding and any registered expert complement
     uint64_t device_free_before = 0;
     uint64_t device_free_after_open = 0;
     uint64_t device_free_after_close = 0;
+};
+
+struct ExpertStorage {
+    uint64_t resident_bytes = 0, pinned_bytes = 0, locked_bytes = 0, file_bytes = 0;
+    int64_t ram_reads = 0;
 };
 
 struct SegmentOptions {
@@ -261,6 +268,9 @@ public:
     /// Own one file mapping and restrict reads to this segment's global layer range. Idempotent.
     bool open_experts(std::string& err);
     strata::core::ExpertSource* experts() const;
+    bool prepare_expert_ram(const core::ExpertCache& cache, std::span<const std::pair<int32_t, int32_t>> ranked,
+                            uint64_t budget, bool pin, std::string& err);
+    ExpertStorage expert_storage() const;
     /// Only the open segment containing the final layer owns a projection.
     const strata::core::NativeHead* output_head() const;
 

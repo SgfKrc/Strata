@@ -17,7 +17,7 @@ public:
     // The segment, pool and optional frozen cache outlive this object. Call on the segment's device.
     // native_input is only for the in-process Verifier::set_next reference.
     bool init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int64_t pos, std::string& err,
-              const HandoffBuffer* native_input = nullptr, const core::ExpertCache* cache = nullptr);
+              const HandoffBuffer* native_input = nullptr, const core::ExpertCache* cache = nullptr, int64_t refills = 0);
     const core::ExpertDispatch& dispatch() const { return dispatch_; }
     bool chain(SegmentWindow& tail, std::string& err);
     // After restoring the session, including its indexer, outside a pending window.
