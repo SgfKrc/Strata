@@ -67,6 +67,7 @@ void Stage::reset() {
     check(window.resume(0, err) && segment.reset_session(err), err);
     history.clear();
     saved = {};
+    snapshot_kv = {};
     base_state = saved_crc = 0;
     commits = chunks = cancels = timeouts = 0;
     state_checks = state_check_ns = client_ack_ns = 0;
@@ -85,7 +86,8 @@ uint64_t Stage::digest(bool before_window) {
     if (!state_tracking) return 0;
     const auto started = Clock::now();
     core::SessionIdentityBuilder state(prefix(history));
-    SnapshotCapture target{saved, reuse_checkpoint, before_window && snapshot_views ? &state : nullptr};
+    SnapshotCapture target{saved, reuse_checkpoint, before_window && snapshot_views ? &state : nullptr,
+                           &snapshot_kv};
     const auto reading = Clock::now();
     Result got(0, 1, 1, false);
     check(capture(segment, history, got, err, before_window ? &target : nullptr), err);
@@ -135,6 +137,7 @@ void Stage::cancel() {
 }
 
 uint64_t Stage::open(SegmentOptions opts, int64_t cut, bool head) {
+    snapshot_kv = {};
     if (head) opts.layer_end = cut;
     else opts.layer_begin = cut;
     check(segment.open(opts, err) && segment.open_experts(err), err);

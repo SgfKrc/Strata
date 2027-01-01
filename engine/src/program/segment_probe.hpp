@@ -73,6 +73,55 @@ struct SnapshotCapture {
     bool reuse;
     core::SessionIdentityBuilder* direct;
     uint64_t copy_ns = 0, hash_ns = 0, copy_bytes = 0, view_bytes = 0;
+    // Per-QSA-layer persistent K/V buffers owned by the Stage across windows; nullptr keeps
+    // capture()'s local ConversationKv (F02/F03 and state-check paths).
+    std::vector<core::ConversationKv>* reuse_kv = nullptr;
+
+    // Explicit (the timing counters must not be filled from a positional initializer).
+    SnapshotCapture(core::ConversationCheckpoint& saved_, bool reuse_, core::SessionIdentityBuilder* direct_,
+                    std::vector<core::ConversationKv>* reuse_kv_ = nullptr)
+        : saved(saved_), reuse(reuse_), direct(direct_), reuse_kv(reuse_kv_) {}
+
+    // Direct hash of one QSA layer's live K/V and pooled bytes: the same fields, tags and order
+    // as observe_kv() over materialized tensors (i64 layer, then K, V, pooled), read straight
+    // from the saved buffers. Only the hash time is accounted; view_bytes stays capture_field-only.
+    bool stream_kv(int64_t layer, const core::ConversationKv& kv, int64_t n, std::string& err) {
+        if (!direct || n <= 0) return true;
+        const auto started = Clock::now();
+        LiveKvSpan k_span, v_span;
+        bool ok = live_kv_geometry(kv.k, kv, n, k_span, err) && live_kv_geometry(kv.v, kv, n, v_span, err);
+        const uint64_t kv_bytes = (uint64_t) n * (uint64_t) kv.heads * (k_span.row ? k_span.row : 0);
+        const uint64_t pooled = kv.pooled.size();
+        auto field = [&](const char* name, uint64_t length, auto&& deliver) {
+            direct->i64("layer", layer);
+            if (!direct->bytes_stream(name, length, [&](const core::SessionIdentityBuilder::ByteSink& sink) {
+                    return deliver(sink);
+                })) {
+                if (err.empty()) err = std::string("incomplete streamed ") + name + " field";
+                return false;
+            }
+            return true;
+        };
+        if (ok)
+            ok = field("K", kv_bytes, [&](const core::SessionIdentityBuilder::ByteSink& sink) {
+                     return visit_live_kv(kv.k, kv, k_span, [&](const uint8_t* p, size_t size) {
+                         return sink(p, size);
+                     }, err);
+                 }) &&
+                 field("V", kv_bytes, [&](const core::SessionIdentityBuilder::ByteSink& sink) {
+                     return visit_live_kv(kv.v, kv, v_span, [&](const uint8_t* p, size_t size) {
+                         return sink(p, size);
+                     }, err);
+                 }) &&
+                 field("pooled", pooled, [&](const core::SessionIdentityBuilder::ByteSink& sink) {
+                     return kv.pooled.visit(0, (size_t) pooled, [&](const uint8_t* p, size_t size, size_t) {
+                         return sink(p, size);
+                     });
+                 });
+        if (!ok && err.empty()) err = "streamed KV hash failed";
+        hash_ns += elapsed_ns(started);
+        return ok;
+    }
 
     void observe_kv(std::span<const Tensor> tensors) {
         if (!direct) return;

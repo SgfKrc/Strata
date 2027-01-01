@@ -876,12 +876,15 @@ uint64_t session_hash64(const void* data, size_t n, uint64_t seed) {
     return h.digest();
 }
 
-void SessionIdentityBuilder::field(const std::string& tag, uint8_t type, const void* data, uint64_t n) {
+void SessionIdentityBuilder::header(const std::string& tag, uint8_t type, uint64_t n) {
     const uint64_t tn = tag.size();
     hash_.update(&tn, 8);
     hash_.update(tag.data(), tag.size());
     hash_.update(&type, 1);
     hash_.update(&n, 8);
+}
+void SessionIdentityBuilder::field(const std::string& tag, uint8_t type, const void* data, uint64_t n) {
+    header(tag, type, n);
     if (n) hash_.update(data, (size_t) n);
 }
 void SessionIdentityBuilder::str(const std::string& tag, const std::string& v) { field(tag, 's', v.data(), v.size()); }
@@ -893,6 +896,18 @@ void SessionIdentityBuilder::f64(const std::string& tag, double v) {
     field(tag, 'f', &bits, 8);
 }
 void SessionIdentityBuilder::bytes(const std::string& tag, const void* data, size_t n) { field(tag, 'b', data, n); }
+bool SessionIdentityBuilder::bytes_stream(const std::string& tag, uint64_t n,
+                                          const std::function<bool(const ByteSink&)>& feed) {
+    header(tag, 'b', n);
+    uint64_t fed = 0;
+    const ByteSink sink = [&](const void* data, size_t bytes) {
+        if (bytes > n - fed) return false;
+        if (bytes) hash_.update(data, bytes);
+        fed += bytes;
+        return true;
+    };
+    return feed(sink) && fed == n;
+}
 
 uint64_t session_config_fingerprint(const SessionConfig& c) {
     SessionIdentityBuilder b(0x434f4e4649473031ull);   // "CONFIG01"

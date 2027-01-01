@@ -44,8 +44,13 @@ struct Rows {
 
 // conversation_kv_save includes the last whole page. In [page, head, cell, dim]
 // layout a short page has a separate unused suffix for EACH head.
-inline bool live_kv(const core::ConversationBuffer& src, const core::ConversationKv& kv, int64_t n,
-                    std::vector<uint8_t>& out, std::string& err) {
+// The validated extent of the live bytes: `row` bytes per (head, cell), `full` bytes of
+// whole pages, then `tail` valid cells in the last page for each head.
+struct LiveKvSpan {
+    size_t row = 0, full = 0, tail = 0;
+};
+inline bool live_kv_geometry(const core::ConversationBuffer& src, const core::ConversationKv& kv, int64_t n,
+                             LiveKvSpan& span, std::string& err) {
     if (n <= 0 || kv.page_size <= 0 || kv.cells < n || kv.cells - n >= kv.page_size ||
         kv.cells % kv.page_size || kv.heads <= 0 || kv.head_dim <= 0)
         return fail(err, "invalid FP16 page geometry");
@@ -53,17 +58,43 @@ inline bool live_kv(const core::ConversationBuffer& src, const core::Conversatio
     if (!core::conversation_detail::product(extent, {(uint64_t) kv.cells, (uint64_t) kv.heads,
                                                    (uint64_t) kv.head_dim, sizeof(uint16_t)}) || src.size() != extent)
         return fail(err, "wrong FP16 pool extent");
-    const size_t row = (size_t) kv.head_dim * sizeof(uint16_t);
-    const size_t tail = (size_t) (n % kv.page_size);
-    const size_t full = (n - tail) * kv.heads * row;
-    out.resize((size_t) n * kv.heads * row);
-    if (!src.read(out.data(), 0, full)) return fail(err, "missing KV pages");
-    for (int64_t h = 0; tail && h < kv.heads; ++h)
-        if (!src.read(out.data() + full + h * tail * row, full + h * kv.page_size * row, tail * row))
+    span.row = (size_t) kv.head_dim * sizeof(uint16_t);
+    span.tail = (size_t) (n % kv.page_size);
+    span.full = (size_t) (n - span.tail) * (size_t) kv.heads * span.row;
+    return true;
+}
+// Deliver the live bytes in live_kv()'s order without a contiguous copy.
+template<class Sink>
+inline bool visit_live_kv(const core::ConversationBuffer& src, const core::ConversationKv& kv,
+                          const LiveKvSpan& span, Sink&& sink, std::string& err) {
+    if (!src.visit(0, span.full, [&](const uint8_t* p, size_t size, size_t) { return sink(p, size); }))
+        return fail(err, "missing KV pages");
+    for (int64_t h = 0; span.tail && h < kv.heads; ++h)
+        if (!src.visit(span.full + (size_t) h * (size_t) kv.page_size * span.row, span.tail * span.row,
+                       [&](const uint8_t* p, size_t size, size_t) { return sink(p, size); }))
             return fail(err, "missing KV tail");
     return true;
 }
-
+// Streams the same bytes as live_kv() straight to `sink` (the snapshot-views hash path).
+template<class Sink>
+inline bool live_kv_bytes(const core::ConversationBuffer& src, const core::ConversationKv& kv, int64_t n,
+                          Sink&& sink, std::string& err) {
+    LiveKvSpan span;
+    return live_kv_geometry(src, kv, n, span, err) && visit_live_kv(src, kv, span, sink, err);
+}
+inline bool live_kv(const core::ConversationBuffer& src, const core::ConversationKv& kv, int64_t n,
+                    std::vector<uint8_t>& out, std::string& err) {
+    LiveKvSpan span;
+    if (!live_kv_geometry(src, kv, n, span, err)) return false;
+    out.resize((size_t) n * (size_t) kv.heads * span.row);
+    size_t at = 0;
+    const bool copied = visit_live_kv(src, kv, span, [&](const uint8_t* p, size_t size) {
+        std::memcpy(out.data() + at, p, size);
+        at += size;
+        return true;
+    }, err);
+    return copied && at == out.size();
+}
 struct Tensor {
     int64_t layer;
     std::string name;

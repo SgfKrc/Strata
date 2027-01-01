@@ -394,6 +394,10 @@ bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, st
     cp.ids.reserve(ids.size());
     for (auto id : ids) cp.ids.push_back(static_cast<int32_t>(id));
     if (!core::conversation_session_sizes(g, ss, z, err)) return false;
+    // Stage-owned persistent K/V (windowed snapshots): one entry per QSA layer, indexed by the
+    // capture loop's qi.  F02/F03 and state checks pass no snapshot and keep the local buffer.
+    auto* reuse_kv = snapshot ? snapshot->reuse_kv : nullptr;
+    if (reuse_kv && reuse_kv->size() != (size_t) ss.qsa_alloc) reuse_kv->resize((size_t) ss.qsa_alloc);
     const bool saved = core::conversation_checkpoint_save(cp, ss, g, err);
     if (!core::conversation_checkpoint_join(cp.gdn.data())) return fail(err, "checkpoint copy failed");
     if (!saved || !core::conversation_checkpoint_validate(cp, ss, g, err)) return false;
@@ -419,17 +423,29 @@ bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, st
         const auto& st = ss.qsa_states[ss.qsa_ord0 + qi];
         if (st.kv_mode || st.shared_kv || core::qsa_kv_format(st) != strata::kernels::kKvF16)
             return fail(err, "segment comparison requires non-streamed FP16 KV");
-        core::ConversationKv kv;
+        core::ConversationKv local_kv;
+        core::ConversationKv& kv = reuse_kv ? (*reuse_kv)[qi] : local_kv;
         if (n) {
             if (!core::conversation_kv_save(kv, st, g, n, true, err)) return false;
-            const auto first = out.state.size();
-            for (const auto* pool : {&kv.k, &kv.v}) {
-                out.state.push_back({l, pool == &kv.k ? "K" : "V", {}});
-                if (!parity::live_kv(*pool, kv, n, out.state.back().bytes, err)) return false;
+            // A persistent image enters reuse only after the saved layout and part sizes match the
+            // geometry this window expects; a mismatch drops the entry and fails closed.
+            if (reuse_kv && !core::conversation_kv_validate(kv, st, g, n, true, err)) {
+                (*reuse_kv)[qi] = {};
+                return false;
             }
-            out.state.push_back({l, "pooled", std::vector<uint8_t>(kv.pooled.size())});
-            if (!kv.pooled.read(out.state.back().bytes.data(), 0, kv.pooled.size())) return fail(err, "missing pooled rows");
-            if (snapshot) snapshot->observe_kv(std::span(out.state).subspan(first));
+            if (snapshot && snapshot->direct) {
+                // snapshot-views: hash live K/V/pooled straight from the saved buffers, no host tensors.
+                if (!snapshot->stream_kv(l, kv, n, err)) return false;
+            } else {
+                const auto first = out.state.size();
+                for (const auto* pool : {&kv.k, &kv.v}) {
+                    out.state.push_back({l, pool == &kv.k ? "K" : "V", {}});
+                    if (!parity::live_kv(*pool, kv, n, out.state.back().bytes, err)) return false;
+                }
+                out.state.push_back({l, "pooled", std::vector<uint8_t>(kv.pooled.size())});
+                if (!kv.pooled.read(out.state.back().bytes.data(), 0, kv.pooled.size())) return fail(err, "missing pooled rows");
+                if (snapshot) snapshot->observe_kv(std::span(out.state).subspan(first));
+            }
         }
         add("tail", cp.tails.data() + qi * z.tail, z.tail);
         add("dead", cp.dead.data() + qi * z.dead, z.dead);

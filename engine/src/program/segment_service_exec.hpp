@@ -123,6 +123,8 @@ struct Stage {
     uint64_t interrupted_pos = 0, interrupted_rows = 0;
     core::SessionIdentityBuilder head_state{0};
     core::ConversationCheckpoint saved;
+    // Persistent window-snapshot K/V, one per QSA layer (Stage-owned; released on reset/open).
+    std::vector<core::ConversationKv> snapshot_kv;
     uint64_t base_state = 0;
     uint32_t saved_crc = 0;
     unsigned commits = 0, chunks = 0, cancels = 0, timeouts = 0;

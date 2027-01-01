@@ -1,0 +1,75 @@
+// P1: a persistent ConversationKv reused across window extents saves exactly what a fresh local
+// image saves (conversation_kv_save writes every part, so a grown/shrunk buffer leaves no stale bytes).
+// Uses host K/V pools and the CUDA runtime copy path conversation_kv_save takes; no device allocation.
+#include "strata/core/conversation_snapshot.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace strata::core;
+
+static int failures = 0;
+static void expect(bool ok, const char* what) {
+    if (!ok) {
+        ++failures;
+        std::printf("FAIL: %s\n", what);
+    }
+}
+
+static bool same_image(const ConversationKv& a, const ConversationKv& b) {
+    return a.format == b.format && a.cells == b.cells && a.heads == b.heads && a.head_dim == b.head_dim &&
+           a.page_size == b.page_size && a.pooled_rows == b.pooled_rows && a.idx_dim == b.idx_dim &&
+           a.k == b.k && a.v == b.v && a.k_scale == b.k_scale && a.v_scale == b.v_scale && a.pooled == b.pooled;
+}
+
+
+int main() {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
+        std::printf("SKIP: no CUDA device\n");
+        return 77;
+    }
+    ModelGeometry g;
+    QsaState st;
+    st.kv_mode = 0;
+    st.n_pages = 520; st.n_slots = st.n_pages; st.max_cells = st.n_pages * 4;
+    st.idx_pooled_rows = st.max_cells / 4 + 2;
+    const size_t kv_bytes = (size_t) st.max_cells * (size_t) g.n_head_kv * (size_t) g.head_dim * sizeof(uint16_t);
+    const size_t pooled_bytes = (size_t) st.idx_pooled_rows * (size_t) g.idx_key_dim * sizeof(float);
+    std::vector<uint16_t> k(kv_bytes / sizeof(uint16_t)), v(kv_bytes / sizeof(uint16_t));
+    std::vector<float> pooled(pooled_bytes / sizeof(float));
+    for (size_t i = 0; i < k.size(); ++i) {
+        k[i] = (uint16_t) (i * 13 + i / 251);
+        v[i] = (uint16_t) (0x8000u + i * 7 + i / 251);
+    }
+    for (size_t i = 0; i < pooled.size(); ++i) pooled[i] = (float) ((i % 97) - 48) * 0.25f;
+    st.k_pool = k.data(); st.v_pool = v.data();
+    st.idx_pooled = pooled.data();
+    st.idx_pooled_allocation = st.idx_pooled; st.idx_pooled_allocation_bytes = pooled_bytes;
+    ConversationKv reused;
+    std::string err;
+    // Window extents grow across pages, repeat, and shrink; the persistent buffer follows each one.
+    for (int n : {1, 3, 4, 5, 7, 8, 127, 128, 129, 511, 512, 513, 2047, 2048, 2049, 8, 3, 2049}) {
+        ConversationKv fresh;
+        if (!conversation_kv_save(fresh, st, g, n, true, err) ||
+            !conversation_kv_save(reused, st, g, n, true, err)) {
+            expect(false, "conversation_kv_save succeeds for fresh and reused buffers");
+            continue;
+        }
+        expect(same_image(reused, fresh), "reused KV save equals a fresh local save");
+        expect(conversation_kv_validate(reused, st, g, n, true, err) &&
+               conversation_kv_validate(fresh, st, g, n, true, err),
+               "reused KV passes the layout/size validation");
+    }
+    if (failures) {
+        std::printf("%d check(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("snapshot_kv_reuse_test: all checks passed\n");
+    return 0;
+}

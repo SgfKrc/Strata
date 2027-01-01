@@ -52,8 +52,16 @@ public:
     void u64(const std::string& tag, uint64_t value);
     void f64(const std::string& tag, double value);
     void bytes(const std::string& tag, const void* data, size_t n);
+    // Streaming bytes(): the same (tag, 'b', n) header as bytes(), then the n payload bytes
+    // delivered through `feed` calling the sink for each piece (no contiguous copy needed).
+    // `feed` returns false on a failed read; bytes_stream returns false if it fails or if the
+    // delivered length is not n.  On false the builder has consumed a partial field and the
+    // caller must discard it (the identity is not usable).
+    using ByteSink = std::function<bool(const void* data, size_t n)>;
+    bool bytes_stream(const std::string& tag, uint64_t n, const std::function<bool(const ByteSink&)>& feed);
     uint64_t digest() const { return hash_.digest(); }
 private:
+    void header(const std::string& tag, uint8_t type, uint64_t n);
     void field(const std::string& tag, uint8_t type, const void* data, uint64_t n);
     SessionHasher hash_;
 };
