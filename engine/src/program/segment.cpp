@@ -102,6 +102,10 @@ void HandoffBuffer::close() {
 
 // FileExpertSource needs the model-wide index to resolve shard offsets. Restrict both
 // reads and the optional host complement to this segment's original layer range.
+// The forwarders below intentionally cover only what the segment paths use (pinned/blob/
+// blob_stable/transient/copy_blob/copy_blobs/warm/reads/cached_share); this wrapper is not a
+// general ExpertSource for Q4S, PCIe, prefetch or cold-read paths. Extend the forwarders before
+// routing those paths through a segment.
 class SegmentExperts final : public core::ExpertSource {
 public:
     explicit SegmentExperts(SegmentRange range) : range_(range) {}
