@@ -1,5 +1,6 @@
 // CPU misses use the serving pool's window-invariant native arithmetic.
 #include "strata/program/segment_window.hpp"
+#include "strata/program/adapt_decay.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -21,7 +22,12 @@ void serve(void* user, const float* x, const int32_t* ids, int64_t n, int64_t k,
 }  // namespace
 
 SegmentWindow::SegmentWindow() = default;
-SegmentWindow::~SegmentWindow() = default;
+SegmentWindow::~SegmentWindow() {
+    if (adaptive_ && cursor_.updating()) {
+        std::string ignored;
+        resolve_swaps(false, ignored);
+    }
+}
 
 bool SegmentWindow::init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int64_t pos, std::string& err,
                          const HandoffBuffer* native_input, const core::ExpertCache* cache, int64_t refills) {
@@ -106,8 +112,113 @@ bool SegmentWindow::init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int6
     return true;
 }
 
+bool SegmentWindow::enable_swaps(core::ExpertCache& cache, std::string& err) {
+#if defined(STRATA_HAVE_Q4S)
+    if (kernels::cpu::expert_layout().sk) { err = "window: swaps require layer-sized experts"; return false; }
+#endif
+    if (!seg_ || !cursor_.idle() || adaptive_ || next_ || native_input_ || !cache.valid() || cache.sealed() ||
+        cache.device_slot(0) != dispatch_.cache_base || seg_->expert_storage().resident_bytes ||
+        !dispatch_.plan || dispatch_.pcie_num || dispatch_.fetch_admit || dispatch_.experts) {
+        err = "window: swaps need a fresh standalone cache with file-backed CPU misses";
+        return false;
+    }
+    adaptive_ = &cache;
+    dispatch_.usage.assign(residency_.size(), 0.0f);
+    pending_.reserve(seg_->layer_end() - seg_->layer_begin());
+    return true;
+}
+
+bool SegmentWindow::queue_swaps(int limit, std::string& err) {
+    if (!adaptive_ || limit <= 0 || limit > adaptive_->slots()) {
+        err = "window: invalid swap budget or cache";
+        return false;
+    }
+    return cursor_.begin_update([&] {
+        pending_.clear();
+        const auto count = dispatch_.n_expert;
+        for (int32_t layer = (int32_t) seg_->layer_begin(); layer < seg_->layer_end(); ++layer) {
+            const auto* heat = dispatch_.usage.data() + layer * count;
+            const auto* slots = residency_.data() + layer * count;
+            int32_t hot = -1, cold = -1;
+            for (int32_t expert = 0; expert < count; ++expert) {
+                if (slots[expert] < 0) {
+                    if (heat[expert] >= 2.0f && (hot < 0 || heat[expert] > heat[hot])) hot = expert;
+                } else if (cold < 0 || heat[expert] < heat[cold]) cold = expert;
+            }
+            if (hot >= 0 && cold >= 0 && core::async_promo::beats_victim(heat[hot], 1, heat[cold], 1, 1.5f, 1.0f))
+                pending_.push_back({heat[hot] - heat[cold], layer, hot, layer, cold, slots[cold]});
+        }
+        const auto take = std::min(pending_.size(), (size_t) limit);
+        std::partial_sort(pending_.begin(), pending_.begin() + take, pending_.end(), [](const Swap& left, const Swap& right) {
+            return left.gain != right.gain ? left.gain > right.gain : left.layer < right.layer;
+        });
+        pending_.resize(take);
+        for (const auto& swap : pending_) {
+            const auto bytes = kernels::cpu::expert_layout().blob_bytes(swap.layer);
+            if (bytes > adaptive_->slot_capacity(swap.slot) || adaptive_->slot_of(swap.layer, swap.out_e) != swap.slot ||
+                adaptive_->slot_of(swap.layer, swap.in_e) != core::kNotResident) {
+                err = "window: incompatible replacement slot";
+                adaptive_->sync_queued(err);
+                return false;
+            }
+            const auto* blob = dispatch_.src->blob_stable(swap.layer, swap.in_e);
+            if (!adaptive_->fill_slot_queued(swap.slot, blob, err, bytes)) {
+                adaptive_->sync_queued(err);
+                return false;
+            }
+            dispatch_.src->note_async_read(blob, nullptr);
+        }
+        return true;
+    }, err);
+}
+
+bool SegmentWindow::resolve_swaps(bool publish, std::string& err) {
+    return cursor_.finish_update([&] {
+        if (!pending_.empty() && !adaptive_->sync_queued(err)) return false;
+        for (const auto& swap : pending_) {
+            if (!publish) {
+                const auto bytes = kernels::cpu::expert_layout().blob_bytes(swap.layer);
+                const auto* blob = dispatch_.src->blob(swap.layer, swap.out_e);
+                if (!adaptive_->fill_slot_blocking(swap.slot, blob, err, bytes)) return false;
+                continue;
+            }
+            adaptive_->replace(swap.layer, swap.out_e, swap.in_e);
+            auto* slots = residency_.data() + swap.layer * dispatch_.n_expert;
+            slots[swap.out_e] = core::kNotResident;
+            slots[swap.in_e] = swap.slot;
+        }
+        if (publish) {
+            const auto begin = seg_->layer_begin() * dispatch_.n_expert;
+            const auto end = seg_->layer_end() * dispatch_.n_expert;
+            if (!pending_.empty() && cudaMemcpy(static_cast<int32_t*>(table_->base()) + begin, residency_.data() + begin,
+                                                (end - begin) * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "window: cannot publish expert replacements";
+                return false;
+            }
+            for (auto index = begin; index < end; ++index) dispatch_.usage[index] *= kAdaptDecayDefault;
+        }
+        if (!pending_.empty() && !adaptive_->sync_queued(err)) return false;
+        pending_.clear();
+        return true;
+    }, err);
+}
+
+bool SegmentWindow::check_residency(std::span<const int32_t> expected, std::string& err) const {
+    if (!table_ || !idle() || !std::equal(expected.begin(), expected.end(), residency_.begin(), residency_.end())) {
+        err = "window: unexpected host residency";
+        return false;
+    }
+    std::vector<int32_t> actual(residency_.size());
+    if (cudaMemcpy(actual.data(), table_->base(), expected.size_bytes(), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        actual != residency_) {
+        err = "window: unexpected device residency";
+        return false;
+    }
+    return true;
+}
+
 bool SegmentWindow::chain(SegmentWindow& tail, std::string& err) {
-    if (!seg_ || !tail.seg_ || next_ || seg_->layer_begin() || !tail.seg_->output_head() ||
+    if (!seg_ || !tail.seg_ || adaptive_ || tail.adaptive_ || next_ || seg_->layer_begin() || !tail.seg_->output_head() ||
         seg_->layer_end() != tail.seg_->layer_begin() || tail.native_input_ != &seg_->handoff() ||
         seg_->handoff().rows() != tail.seg_->handoff().rows() || seg_->session().max_cells != tail.seg_->session().max_cells ||
         position() != tail.position() || !cursor_.idle()) {
@@ -120,7 +231,7 @@ bool SegmentWindow::chain(SegmentWindow& tail, std::string& err) {
 }
 
 bool SegmentWindow::resume(int64_t pos, std::string& err) {
-    if (!seg_ || !cursor_.idle() || pos < 0 || pos >= seg_->session().max_cells) {
+    if (!seg_ || adaptive_ || !cursor_.idle() || pos < 0 || pos >= seg_->session().max_cells) {
         err = "window: cannot resume at this position";
         return false;
     }
@@ -129,7 +240,7 @@ bool SegmentWindow::resume(int64_t pos, std::string& err) {
 }
 
 bool SegmentWindow::cancel(const core::ConversationCheckpoint& prefix, std::string& err) {
-    if (!seg_ || next_ || native_input_ || !cursor_.pending() || position() != (int64_t) prefix.ids.size()) {
+    if (!seg_ || adaptive_ || next_ || native_input_ || !cursor_.pending() || position() != (int64_t) prefix.ids.size()) {
         err = "window: cancellation needs a pending standalone window and its base checkpoint";
         return false;
     }
@@ -140,7 +251,8 @@ bool SegmentWindow::cancel(const core::ConversationCheckpoint& prefix, std::stri
 
 bool SegmentWindow::verify(int64_t pos, std::span<const int32_t> tokens, std::span<const float> input,
                            std::span<int32_t> predictions, std::string& err) {
-    if (!seg_ || native_input_ || !seg_->is_open() || tokens.size() > (size_t) seg_->handoff().rows() ||
+    if (!seg_ || native_input_ || !seg_->is_open() || (adaptive_ && tokens.size() != 1) ||
+        tokens.size() > (size_t) seg_->handoff().rows() ||
         input.size() != (seg_->layer_begin() ? tokens.size() * seg_->handoff().floats_per_row() : 0) ||
         ((next_ || seg_->output_head()) && predictions.size() != tokens.size()) ||
         std::any_of(tokens.begin(), tokens.end(), [&](int32_t id) { return id < 0 || id >= seg_->geometry().n_vocab; })) {

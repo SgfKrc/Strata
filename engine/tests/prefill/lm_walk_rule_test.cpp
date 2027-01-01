@@ -67,6 +67,12 @@ int main() {
     // a pinned expert is not streamed
     {
         auto pin3 = [](int64_t l, int32_t e) { return l == 2 && e == 3; };
+        std::vector<int32_t> previous;
+        CHECK(lm_streamed_experts(2, ne, nullptr, pin3, &previous).empty());
+        previous.resize(ne);
+        for (int expert : {3, 5, 7, 255}) previous[expert] = 2;
+        CHECK(lm_streamed_experts(1, ne, host_res.data(), pin3, &previous) == std::vector<int32_t>({3, 7}));
+        CHECK(lm_streamed_experts(2, ne, host_res.data(), pin3, &previous) == std::vector<int32_t>({5, 7, 255}));
         const std::vector<int32_t> v = lm_streamed_experts(2, ne, nullptr, pin3);
         CHECK(v.size() == 255);
         bool has3 = false;

@@ -138,6 +138,7 @@ static void check_windows() {
                !c.verify(5, 0, 8, 13, ok, err) && !c.verify(5, 9, 8, 14, ok, err) &&
                !c.verify(5, t, 8, 4 + t, ok, err), "reject before launch");
         expect(c.verify(5, t, 8, 13, ok, err) && c.pending() && !c.idle(), "pending window owns checkpoint");
+        expect(!c.begin_update(ok, err), "cannot evict a slot while a window is pending");
         expect(!c.verify(5, t, 8, 13, ok, err) && !c.commit(4, k, ok, err) &&
                !c.commit(5, 0, ok, err) && !c.commit(5, t + 1, ok, err), "protect pending graph inputs");
         expect(c.commit(5, k, ok, err) && c.idle() && !c.pending() && c.position() == 5 + k &&
@@ -145,6 +146,15 @@ static void check_windows() {
     }
     auto ok = [] { return true; };
     auto bad = [] { return false; };
+    WindowCursor swap(3);
+    expect(!swap.finish_update(ok, err) && swap.begin_update(ok, err) && swap.updating() &&
+           !swap.begin_update(ok, err) && !swap.verify(3, 1, 1, 5, ok, err) && !swap.commit(3, 1, ok, err) &&
+           !swap.cancel(ok, err) && swap.finish_update(ok, err) && !swap.finish_update(ok, err) &&
+           swap.position() == 3 && swap.idle(), "a queued swap excludes all windows until publication or rollback");
+    expect(swap.begin_update(ok, err) && !swap.finish_update(bad, err) && !swap.idle() &&
+           !swap.verify(3, 1, 1, 5, ok, err), "failed publication quarantines the cache");
+    WindowCursor issue(0);
+    expect(!issue.begin_update(bad, err) && !issue.finish_update(ok, err) && !issue.idle(), "failed copy poisons cursor");
     WindowCursor a(0), b(0);
     expect(!a.verify(0, 1, 1, 1, bad, err) && !a.verify(0, 1, 1, 1, ok, err), "failed verification poisons cursor");
     expect(b.verify(0, 1, 1, 1, ok, err) && !b.commit(0, 1, bad, err) && !b.commit(0, 1, ok, err) &&

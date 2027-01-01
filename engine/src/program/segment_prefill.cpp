@@ -60,8 +60,8 @@ void usage() {
     std::fprintf(stderr, "usage: segment_prefill_probe --pack DIR --native-dense-gguf FILE --ple-gguf FILE "
                          "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N] "
                          "[--check [--expert-slots N --expert-profile PATH | "
-                         "--super N [--tail-super N] [--allow-fallback] [--fail-tail-pin tables|rows]] "
-                         "| --windows [--expert-slots N --expert-profile PATH [--expert-ram-mib N] [--expert-loan]] "
+                         "--super N [--tail-super N] [--expert-prefetch | [--allow-fallback] [--fail-tail-pin tables|rows]]] "
+                         "| --windows [--expert-slots N --expert-profile PATH [[--expert-ram-mib N] [--expert-loan] | --expert-swaps N]] "
                          "| --loopback PORT --session HEX32 [--recover SCENARIO | "
                          "--super N [--tail-super N] [--frame-bytes N] [--fragment-fault duplicate|missing|cancel|retry "
                          "| --recover clean|reconnect|cancel-first|cancel] | "
@@ -79,6 +79,10 @@ Options parse(int argc, char** argv) {
         const std::string_view key = argv[i];
         if (key == "--help" || key == "-h") { usage(); std::exit(0); }
         if (key == "--check") { o.check = true; continue; }
+        if (key == "--expert-prefetch") {
+            o.layer.prefetch = {{Prefill::LmPrefetch::Demand}};
+            continue;
+        }
         if (key == "--allow-fallback") { o.layer.fallback = true; continue; }
         if (key == "--windows") { o.windows = true; continue; }
         if (key == "--expert-loan") { o.host.loan = true; continue; }
@@ -99,6 +103,9 @@ Options parse(int argc, char** argv) {
         else if (key == "--expert-slots") {
             o.slots = number<int64_t>(value);
             if (!o.slots) throw std::invalid_argument("expected positive slots per segment");
+        } else if (key == "--expert-swaps") {
+            o.host.swaps = number<int>(value);
+            if (!o.host.swaps) throw std::invalid_argument("expected positive swaps per round");
         } else if (key == "--expert-ram-mib") {
             const auto mib = number<uint64_t>(value);
             if (!mib || mib > (UINT64_MAX >> 20)) throw std::invalid_argument("invalid per-segment RAM budget");
@@ -140,6 +147,9 @@ Options parse(int argc, char** argv) {
         } else throw std::invalid_argument("unknown argument " + std::string(key));
     }
     const bool network = o.port >= 0 && o.layer.head_cap;
+    if (!o.layer.prefetch.empty() && (!o.check || !o.layer.head_cap || o.layer.fallback ||
+        o.layer.fault != Prefill::LmPinFault::None || o.slots || network || o.windows))
+        throw std::invalid_argument("--expert-prefetch requires --check --super without slots, fallback or faults");
     const bool layer_session = network && !o.scenario.empty();
     if (layer_session && (!o.fragments.fault.empty() || (o.scenario != "clean" && o.scenario != "reconnect" &&
                           o.scenario != "cancel-first" && o.scenario != "cancel")))
@@ -172,6 +182,8 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument(err);
     if ((o.host.budget || o.host.loan) && (!o.windows || !o.slots))
         throw std::invalid_argument("expert RAM and loans require cached --windows");
+    if (o.host.swaps && (!o.windows || o.host.swaps > o.slots || o.host.loan || o.host.budget))
+        throw std::invalid_argument("swaps require cached --windows, a per-segment limit <= slots, no RAM or loan");
     if (o.slots || !profile.empty()) {
         const auto& geometry = core::kCompiledGeometry;
         if ((!o.check && !o.windows) || o.layer.head_cap || profile.empty() || !o.slots ||
@@ -418,6 +430,8 @@ bool run(Options& o, Path path, Result& out, std::string& err, bool control = fa
                 !tail_cache.emplace().fill(tail, o.ranked, o.slots, o.tail, err)) return false;
         }
         Prefill first, second;
+        auto* sample = path == Path::External && !layer.prefetch.empty() ? &layer.prefetch.back() : nullptr;
+        if (sample) first.lm_prefetch_mode = second.lm_prefetch_mode = sample->mode;
         auto& last = split ? second : first;
         first.set_stage(0, head.layer_end(), path == Path::Native ? &second : nullptr);
         if (split) second.set_stage(o.cut, -1, nullptr);
@@ -469,7 +483,9 @@ bool run(Options& o, Path path, Result& out, std::string& err, bool control = fa
         // Only the external path re-enters the head at nonzero positions. Keep the
         // original single/multi-chunk property identical across all three paths.
         const bool timed = o.slots && path == Path::External;
-        const auto start = timed ? parity::Clock::now() : parity::Clock::time_point{};
+        const auto head_before = sample ? head.expert_storage().file_bytes : 0;
+        const auto tail_before = sample ? tail.expert_storage().file_bytes : 0;
+        const auto start = timed || sample ? parity::Clock::now() : parity::Clock::time_point{};
         if (layer.size && path == Path::External) {
             if (!layer.walk(first, second, head, tail, o.ids, out, err)) return false;
         } else {
@@ -484,6 +500,11 @@ bool run(Options& o, Path path, Result& out, std::string& err, bool control = fa
         }
         if (cudaDeviceSynchronize() != cudaSuccess) return fail(err, "prefill sync failed");
         if (timed) (control ? o.control_ns : o.cached_ns) = parity::elapsed_ns(start);
+        if (sample) {
+            sample->walk_ns = parity::elapsed_ns(start);
+            sample->head.file_bytes = head.expert_storage().file_bytes - head_before;
+            sample->tail.file_bytes = tail.expert_storage().file_bytes - tail_before;
+        }
         auto actual = [&](const Prefill& p) {
             const auto& s = p.stats();
             return s.chunk_major_rows == (layer.size ? 0 : n) && s.tokens == n && s.chunks == (n + o.chunk - 1) / o.chunk &&
@@ -514,7 +535,9 @@ bool run(Options& o, Path path, Result& out, std::string& err, bool control = fa
         if (layer.size) {
             trace.insert(trace.end(), std::make_move_iterator(tail_trace.begin()), std::make_move_iterator(tail_trace.end()));
             const auto streamed = first.stats().experts_streamed + (split ? second.stats().experts_streamed : 0);
-            if (!layer.check(trace, path != Path::External, n, streamed, err)) return false;
+            const bool compare = path != Path::External || (sample && sample->mode != Prefill::LmPrefetch::Demand);
+            if (!layer.check(trace, compare, n, streamed, err)) return false;
+            if (sample && !sample->account(compare ? trace : layer.reference, o.cut, err)) return false;
         } else if (layer.head_cap) {
             for (const auto& ids : routes)
                 if ((int64_t) ids.size() != n * head.geometry().n_expert_used) return fail(err, "fallback routing incomplete");
@@ -564,6 +587,12 @@ void fixed_settings(const parity::LayerCheck& layer, bool cache_windows) {
         set("STRATA_PREFILL_LM_EVEN", "1");
         set("STRATA_PREFILL_LM_FORCE", "0");
         set("STRATA_LM_PREFETCH", "0");
+        if (!layer.prefetch.empty()) {
+            set("STRATA_STAGER_THREADS", "8");
+            set("STRATA_STAGER_RING", "32");
+            set("STRATA_STAGER_BATCH", "4");
+            set("STRATA_MMQ_TIER_SORT", "0");
+        }
     }
 }
 }  // namespace
@@ -587,6 +616,8 @@ int main(int argc, char** argv) try {
         std::string err;
         if (!run(o, path, result, err, control) || (ref && !parity::compare(*ref, result, err))) {
             if (control) throw std::runtime_error("uncached external: " + err);
+            if (path == Path::External && !o.layer.prefetch.empty())
+                throw std::runtime_error(std::string(o.layer.prefetch.back().name()) + ": " + err);
             const char* name = path == Path::Whole ? "whole" : path == Path::Native ? "native" : "external";
             throw std::runtime_error(std::string(name) + ": " + err);
         }
@@ -608,6 +639,12 @@ int main(int argc, char** argv) try {
     }
     auto result = execute(!o.layer.head_cap && (o.check || !o.cut) ? Path::Whole : Path::External);
     if (o.check) {
+        if (!o.layer.prefetch.empty()) {
+            for (auto mode : {Prefill::LmPrefetch::All, Prefill::LmPrefetch::Previous}) {
+                o.layer.prefetch.push_back({mode});
+                execute(Path::External, &result);
+            }
+        }
         execute(Path::Native, &result);
         if (o.slots) execute(Path::External, &result, true);
         execute(o.layer.head_cap ? Path::Whole : Path::External, &result);

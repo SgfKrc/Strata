@@ -1393,6 +1393,7 @@ struct Stager {
     std::vector<Job> jobs;
     std::unique_ptr<std::atomic<int>[]> ready;
     // layer-major prefill: a job the routing turned out not to need (`skip`) is not read once nobody has claimed it
+    enum Skip : char { Needed, Requested, Omitted };
     std::unique_ptr<std::atomic<char>[]> skipped;
     size_t ready_cap = 0;
     // gen << 32 | n << 16 | next index: a claim is a CAS on the generation it woke for (a thread late from the
@@ -1407,7 +1408,6 @@ struct Stager {
     int device = 0;
 
     bool init(size_t blob_bytes, int nthreads) {
-        if (const char* v = std::getenv("STRATA_STAGER_RING")) kRing = std::clamp(std::atoi(v), 2, 256);
         buf.assign((size_t) kRing, nullptr);
         pinned.assign((size_t) kRing, 0);
         dma_done.assign((size_t) kRing, nullptr);
@@ -1448,7 +1448,7 @@ struct Stager {
         { std::lock_guard<std::mutex> lk(mu); quit = true; }
         cv.notify_all();
         for (auto& t : threads) t.join();
-        for (int i = 0; i < kRing; ++i) {
+        for (size_t i = 0; i < dma_done.size(); ++i) {
             if (dma_done[i]) cudaEventDestroy(dma_done[i]);
             if (buf[i] && pinned[i]) cudaFreeHost(buf[i]);
         }
@@ -1509,7 +1509,10 @@ struct Stager {
                 size_t nr = 0;
                 core::ExpertSource* from = nullptr;
                 for (int i = j; i < j + k; ++i) {
-                    if (skipped[(size_t) i].load(std::memory_order_acquire)) continue;   // nothing will read it: no copy
+                    if (skipped[(size_t) i].load(std::memory_order_acquire)) {
+                        skipped[(size_t) i].store(Omitted, std::memory_order_relaxed);
+                        continue;
+                    }
                     const Job& jb = jobs[(size_t) i];
                     if (jb.from == nullptr) { std::memcpy(buf[i % kRing], jb.src, jb.bytes); continue; }
                     from = jb.from;
@@ -1556,7 +1559,7 @@ struct Stager {
         }
         for (size_t i = 0; i < jobs.size(); ++i) {
             ready[i].store(0, std::memory_order_relaxed);
-            skipped[i].store(0, std::memory_order_relaxed);
+            skipped[i].store(Needed, std::memory_order_relaxed);
         }
         issued.store(0);
         ++gen;
@@ -1565,7 +1568,10 @@ struct Stager {
     }
     /// Layer-major prefill: job j's bytes are not needed after all (the routing skipped the expert) - a thread that has not
     /// started it yet marks it ready without reading.  Never waited for, so its buffer's content does not matter.
-    void skip(int j) { skipped[(size_t) j].store(1, std::memory_order_release); }
+    void skip(int j) { skipped[(size_t) j].store(Requested, std::memory_order_release); }
+    bool copied(size_t index) const {
+        return ready[index].load(std::memory_order_acquire) && skipped[index].load(std::memory_order_relaxed) != Omitted;
+    }
     /// Layer-major prefill, before wait(j): the launching thread stages its jobs in increasing order, so a job below j
     /// it has not issued was skipped and never gets a DMA - the watermark moves to j.  A skipped job is never issued,
     /// so without this a routed job after about a ring's depth of skipped ones waits for `issued` forever.
@@ -1986,6 +1992,7 @@ struct Prefill::Impl {
     bool fused_bufs = false;
     int64_t tail_req = -1;   // the MMQ tail (tokens) the fused layout was carved for: -1 = stream_all_min() - 1 (start-up, the way back); relayout's `tail`
     std::unique_ptr<Stager> stager;         // the unpinned experts' host copies (step 4)
+    std::unique_ptr<Stager> lm_demand;
     std::unique_ptr<PrefillWarmer> warmer;   // STRATA_PREFILL_WARM=1: the per-layer walk's page warming
     std::vector<std::vector<int64_t>> warm_prev;   // per layer: the file-tier experts of the previous chunk
     cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
@@ -2057,6 +2064,7 @@ struct Prefill::Impl {
         int64_t S = 0;                       // tokens of a super-chunk (0: not allocated)
         static constexpr int64_t unplanned = -1, in_flight = -2;
         int64_t external_end = 0, external_next = unplanned;
+        std::vector<std::vector<int32_t>> previous_counts;
         bool r_dev = false;                  // its residual rows in VRAM (else R_host, copied per sub-chunk)
         bool dev_borrowed = false;           // true when `dev` is carved from the lent expert-cache tail (do not cudaFree)
         void* dev = nullptr;                 // the one device allocation the pointers below are carved from
@@ -3101,7 +3109,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         const int threads = stv ? std::clamp(std::atoi(stv), 1, 32)
                                 : files ? (cpu_governor_on() ? gov_ssd_threads : 32)
                                         : std::max(2, std::min(4, hw / 4));
-        if (files && std::getenv("STRATA_STAGER_RING") == nullptr) m.stager->kRing = 4 * threads;
+        if (const char* ring = std::getenv("STRATA_STAGER_RING")) m.stager->kRing = std::clamp(std::atoi(ring), 2, 256);
+        else if (files) m.stager->kRing = 4 * threads;
         // pp-opt: with files, each thread claims runs of neighbouring blobs and reads them as one request (copy_blobs);
         // STRATA_STAGER_BATCH=1 is the A/B arm (one blob per request, as before)
         {
@@ -3109,10 +3118,32 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             const int want = bv ? std::atoi(bv) : files ? 8 : 1;
             m.stager->batch = std::clamp(want, 1, Stager::kMaxBatch);
         }
-        if (!m.stager->init((size_t) MAXBLOB(), threads)) ok = false;
+        int workers = threads;
+        if (lm_prefetch_mode == LmPrefetch::Previous) {
+            if (threads < 2 || m.stager->kRing < 4) {
+                err = "previous-block prefetch needs at least two workers and four host slots";
+                return false;
+            }
+            m.lm_demand = std::make_unique<Stager>();
+            m.lm_demand->kRing = m.stager->kRing / 2;
+            m.stager->kRing -= m.lm_demand->kRing;
+            workers -= threads / 2;
+            m.lm_demand->batch = std::min(m.stager->batch, m.lm_demand->kRing);
+            if (!m.lm_demand->init((size_t) MAXBLOB(), threads / 2)) ok = false;
+        }
+        if (!m.stager->init((size_t) MAXBLOB(), workers)) ok = false;
         m.stager->batch = std::min(m.stager->batch, m.stager->kRing);
     }
-    pf_mark("init: stager ring (pinned host buffers)", tr_last, (uint64_t) m.stager->kRing * (uint64_t) MAXBLOB());
+    const int host_slots = m.stager->kRing + (m.lm_demand ? m.lm_demand->kRing : 0);
+    pf_mark("init: stager ring (pinned host buffers)", tr_last, (uint64_t) host_slots * (uint64_t) MAXBLOB());
+    if (lm_prefetch_mode != LmPrefetch::Default) {
+        for (const auto* queue : {m.stager.get(), m.lm_demand.get()}) {
+            if (queue && std::count(queue->pinned.begin(), queue->pinned.end(), 1) != queue->kRing) {
+                err = "prefetch comparison requires fully pinned host rings";
+                return false;
+            }
+        }
+    }
     if (!m.warmer && src != nullptr && src->warms()) {
         const char* wv = std::getenv("STRATA_PREFILL_WARM");
         if (wv != nullptr && std::atoi(wv) != 0) {
@@ -10975,6 +11006,7 @@ void Prefill::lm_release() {
     m.lm.xa = nullptr;
     m.lm.xr = nullptr;
     m.lm.ids = m.lm.tab = nullptr;
+    m.lm.previous_counts.clear();
     m.lm.S = 0;
 }
 
@@ -12325,7 +12357,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     std::vector<int> pf_job((size_t) NEr, -1);   // the layer's prefetch: expert -> stager job (-1: not streamed)
     // every streamed expert of layer l, in id order, to the stager - started with the layer's attention halves, so
     // the NVMe / page-cache reads overlap them (at a super-chunk's size nearly every expert is routed)
-    static const bool pf_on = [] { const char* e = std::getenv("STRATA_LM_PREFETCH"); return e == nullptr || e[0] != '0'; }();
+    static const bool pf_default = [] { const char* e = std::getenv("STRATA_LM_PREFETCH"); return e == nullptr || e[0] != '0'; }();
+    const bool selective = lm_prefetch_mode == LmPrefetch::Previous;
+    const bool pf_on = lm_prefetch_mode == LmPrefetch::Default ? pf_default : lm_prefetch_mode != LmPrefetch::Demand;
+    const bool measure_reads = lm_prefetch_mode != LmPrefetch::Default && on_lm_layer;
+    if (selective) {
+        if (!lb.external_end || !m.lm_demand || multi) {
+            err = "previous-block prefetch requires a single external layer walk";
+            return false;
+        }
+        lb.previous_counts.resize((size_t) (LE - LB));
+    }
     auto expert_blob_bytes = [&](int64_t ll, int32_t ee) -> size_t {
 #if defined(STRATA_HAVE_Q4S)
         return (size_t) lay.blob_bytes(ll, ee);
@@ -12334,24 +12376,20 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         return (size_t) lay.blob_bytes(ll);
 #endif
     };
+    auto stage_job = [&](int64_t layer, int32_t expert) -> Stager::Job {
+        const size_t bytes = expert_blob_bytes(layer, expert);
+        const auto* blob = m.src->transient(layer, expert) ? nullptr : m.src->blob_stable(layer, expert);
+        return {blob, bytes, blob ? nullptr : m.src, (int32_t) layer, expert};
+    };
     auto lm_prefetch = [&](int64_t l) -> bool {
         std::fill(pf_job.begin(), pf_job.end(), -1);
         if (m.src == nullptr || !pf_on) return true;
         std::vector<Stager::Job> js;
-        const bool pdirect = false;   // (STRATA_PREFILL_DIRECT, #1670's other commit, is not ported)
-        for (const int32_t e : strata::prefill::lm_streamed_experts(l, NEr, m.cache ? m.host_res : nullptr, [&](int64_t ll, int32_t ee) { return m.src->pinned(ll, ee); })) {
-            const size_t bb = expert_blob_bytes(l, e);
+        const auto* previous = selective ? &lb.previous_counts[(size_t) (l - LB)] : nullptr;
+        auto pinned = [&](int64_t layer, int32_t expert) { return m.src->pinned(layer, expert); };
+        for (const int32_t e : lm_streamed_experts(l, NEr, m.cache ? m.host_res : nullptr, pinned, previous)) {
             pf_job[(size_t) e] = (int) js.size();
-            if (pdirect || m.src->transient(l, e)) {
-                js.push_back({nullptr, bb, m.src, (int32_t) l, e});
-                continue;
-            }
-            const uint8_t* b = m.src->blob_stable(l, e);
-            if (!b) {   // #4695: no contiguous mapped blob (Windows, the mapping dropped for unbuffered reads): the source copies it itself
-                js.push_back({nullptr, bb, m.src, (int32_t) l, e});
-                continue;
-            }
-            js.push_back({b, bb});
+            js.push_back(stage_job(l, e));
         }
         m.stager->start(std::move(js));
         return true;
@@ -12458,37 +12496,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 if (!off.empty()) off.back() = cursor;
             }
         }
-        // the stager was started with every streamed expert of the layer when its attention halves began (the
-        // prefetch); an expert the routing skipped is never waited for (a later job's issue covers its buffer)
         std::vector<int> job_of(uniq.size(), -1), stage_of(uniq.size(), -1);
         for (size_t u = 0; u < uniq.size(); ++u) job_of[u] = pf_job[(size_t) uniq[u]];
         for (int32_t e = 0; e < NEr; ++e)   // prefetched but not routed: not read, if not started yet
             if (cnt[(size_t) e] == 0 && pf_job[(size_t) e] >= 0) m.stager->skip(pf_job[(size_t) e]);
-        if (!pf_on && m.src != nullptr) {   // STRATA_LM_PREFETCH=0: the routed experts only, started now
+        Stager* demand = selective ? m.lm_demand.get() : m.stager.get();
+        if ((!pf_on || selective) && m.src != nullptr) {
             std::vector<Stager::Job> js;
-            const bool pdirect = false;   // (STRATA_PREFILL_DIRECT, #1670's other commit, is not ported)
             for (size_t u = 0; u < uniq.size(); ++u) {
                 const int32_t e = uniq[u];
-                if (resident(e) || m.src->pinned(l, e)) continue;
-                const size_t bb = expert_blob_bytes(l, e);
+                if (job_of[u] >= 0 || resident(e) || m.src->pinned(l, e)) continue;
                 job_of[u] = (int) js.size();
-                if (pdirect || m.src->transient(l, e)) {
-                    js.push_back({nullptr, bb, m.src, (int32_t) l, e});
-                    continue;
-                }
-                const uint8_t* b = m.src->blob_stable(l, e);
-                if (!b) {   // #4695: as in lm_prefetch
-                    js.push_back({nullptr, bb, m.src, (int32_t) l, e});
-                    continue;
-                }
-                js.push_back({b, bb});
+                js.push_back(stage_job(l, e));
             }
-            m.stager->start(std::move(js));
+            demand->start(std::move(js));
         }
-        struct StagerDone {
-            Stager* st;
-            ~StagerDone() { if (st) st->finish(); }
-        } stager_done{m.stager.get()};
+        StagerStop stager_done{m.stager.get()}, demand_done{selective ? demand : nullptr};
         // the tables: rows sorted by expert (token order within one), then per group its bounds and per-token CSR
         int32_t* th = lb.tab_host;
         int32_t* row_tok = th;
@@ -12626,10 +12649,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 uploaded = cudaMemcpyAsync(m.stage_dev[sl], b, bb, cudaMemcpyHostToDevice, m.copy);
                 ++stats_.experts_dma;
             } else {
-                m.stager->pass(job_of[u]);   // the prefetched jobs below it the routing skipped get no DMA
-                const uint8_t* hb = m.stager->wait(job_of[u]);
+                const bool early = pf_on && (!selective || pf_job[(size_t) e] >= 0);
+                Stager* queue = early ? m.stager.get() : demand;
+                queue->pass(job_of[u]);
+                const auto wait_start = measure_reads ? Clock::now() : Clock::time_point{};
+                const uint8_t* hb = queue->wait(job_of[u]);
+                if (measure_reads) {
+                    auto& wait = early ? trace.early_wait_ns : trace.demand_wait_ns;
+                    wait += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - wait_start).count();
+                }
                 uploaded = cudaMemcpyAsync(m.stage_dev[sl], hb, bb, cudaMemcpyHostToDevice, m.copy);
-                m.stager->issued_one(job_of[u], m.copy);
+                queue->issued_one(job_of[u], m.copy);
             }
             if (uploaded != cudaSuccess) { err = cudaGetErrorString(uploaded); return false; }
             cudaEventRecord(m.copied[sl], m.copy);
@@ -12910,6 +12940,18 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             core::progress_beat();
         }
         ms_experts += ms_since(th0);
+        if (measure_reads) {
+            const auto drain = Clock::now();
+            for (auto* guard : {&stager_done, &demand_done}) {
+                if (guard->st) guard->st->finish();
+                guard->st = nullptr;
+            }
+            trace.drain_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - drain).count();
+            for (int32_t expert = 0; expert < NEr; ++expert) {
+                const int job = pf_job[(size_t) expert];
+                if (job >= 0) trace.early_reads.emplace_back(expert, m.stager->copied((size_t) job));
+            }
+        }
         if (on_lm_layer) on_lm_layer(std::move(trace));
         // STRATA_LM_FLOW=<path|1>: one JSON line per layer and super-chunk after its expert pass.  This is the only
         // per-layer traffic record of the layer-major walk (lm_prepare declines STRATA_PREFILL_DUMP_R_ALL).  The
@@ -12945,6 +12987,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 std::fflush(flow_f);
             }
         }
+        if (selective) lb.previous_counts[(size_t) (l - LB)] = std::move(cnt);
         return true;
     };
 

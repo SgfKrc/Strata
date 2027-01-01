@@ -355,12 +355,16 @@ public:
     using ExternalHandoff = std::function<bool(const float* rows, int64_t count, int64_t pos0, std::string& err)>;
     void set_external_handoff(ExternalHandoff fn) { ext_handoff_ = std::move(fn); }
 
+    enum class LmPrefetch { Default, Demand, All, Previous };
+    LmPrefetch lm_prefetch_mode = LmPrefetch::Default;
     struct LmLayer {
         int64_t layer, pos, capacity;
         bool device_rows;
         std::vector<int32_t> ids;
         std::vector<float> weights;
         std::vector<std::pair<int32_t, size_t>> uploads;
+        std::vector<std::pair<int32_t, bool>> early_reads{};
+        uint64_t early_wait_ns = 0, demand_wait_ns = 0, drain_ns = 0;
     };
     std::function<void(LmLayer&&)> on_lm_layer;
     void set_staged_observer(std::function<void(LmLayer&&)> observer);

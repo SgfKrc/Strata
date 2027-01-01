@@ -136,6 +136,9 @@ public:
     const uint8_t* blob_stable(int64_t l, int64_t e) override {
         return range_.contains(l) ? files_.blob_stable(l, e) : nullptr;
     }
+    void note_async_read(const uint8_t* blob, void* stream) override {
+        files_.note_async_read(blob, stream);
+    }
     bool transient(int64_t l, int64_t e) const override {
         return range_.contains(l) && files_.transient(l, e);
     }

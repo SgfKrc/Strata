@@ -3,6 +3,7 @@
 #pragma once
 
 #include "strata/program/segment.hpp"
+#include "strata/core/async_promo.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/verify.hpp"
 
@@ -14,11 +15,17 @@ class SegmentWindow {
 public:
     SegmentWindow();
     ~SegmentWindow();
-    // The segment, pool and optional frozen cache outlive this object. Call on the segment's device.
+    // The segment, pool and optional cache outlive this object. Call on the segment's device.
     // native_input is only for the in-process Verifier::set_next reference.
     bool init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int64_t pos, std::string& err,
               const HandoffBuffer* native_input = nullptr, const core::ExpertCache* cache = nullptr, int64_t refills = 0);
     const core::ExpertDispatch& dispatch() const { return dispatch_; }
+    using Swap = core::async_promo::PromoSwap;
+    bool enable_swaps(core::ExpertCache& cache, std::string& err);
+    bool queue_swaps(int limit, std::string& err);
+    std::span<const Swap> queued() const { return pending_; }
+    bool resolve_swaps(bool publish, std::string& err);
+    bool check_residency(std::span<const int32_t> expected, std::string& err) const;
     bool chain(SegmentWindow& tail, std::string& err);
     // After restoring the session, including its indexer, outside a pending window.
     bool resume(int64_t pos, std::string& err);
@@ -40,6 +47,8 @@ private:
     std::vector<int32_t> residency_;
     std::unique_ptr<core::DeviceArena> table_;
     core::ExpertDispatch dispatch_;
+    core::ExpertCache* adaptive_ = nullptr;
+    std::vector<Swap> pending_;
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     std::unique_ptr<cuda_provider::DeviceProviders> providers_;
 #endif

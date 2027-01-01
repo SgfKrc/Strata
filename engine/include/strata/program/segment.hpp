@@ -34,6 +34,25 @@ public:
     bool idle() const { return rows_ == 0; }
     int64_t rows() const { return rows_; }
     bool pending() const { return rows_ > 0; }
+    bool updating() const { return rows_ == -2; }
+
+    template<class Issue>
+    bool begin_update(Issue issue, std::string& err) {
+        if (!idle()) { err = "window: cannot update a busy cache"; return false; }
+        rows_ = -1;
+        if (!issue()) return false;
+        rows_ = -2;
+        return true;
+    }
+
+    template<class Resolve>
+    bool finish_update(Resolve resolve, std::string& err) {
+        if (!updating()) { err = "window: no queued cache update"; return false; }
+        rows_ = -1;
+        if (!resolve()) return false;
+        rows_ = 0;
+        return true;
+    }
 
     template<class Run>
     bool verify(int64_t pos, size_t rows, size_t capacity, int64_t limit, Run run, std::string& err) {

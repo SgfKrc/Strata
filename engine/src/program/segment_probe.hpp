@@ -20,6 +20,7 @@ struct HostPlan {
     uint64_t budget = 0;
     Ranking ranked;
     bool loan = false;
+    int swaps = 0;
 };
 
 struct CacheStats {
