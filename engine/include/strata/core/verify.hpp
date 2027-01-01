@@ -333,6 +333,11 @@ public:
     /// Before init: linear text segments commit T=1 explicitly and snapshot immediately
     /// after partial commit, before the next append can replace a rejected indexer block.
     void set_segment_commit() { segment_commit_ = true; }
+    /// Probe observation of the raw layer-0 routed-expert parts of a solo T=1 segment window.
+    /// Set before the first window of that size is captured; first_moe_window() rejects every
+    /// window whose configuration cannot expose those buffers (non-T=1, non-segment, non-native,
+    /// batch/tree, deferred fusion, or a fused shared-gate / HIP atomic combine path) before any
+    /// capture or layer work starts.
     struct FirstMoE {
         const float *input, *weights, *shared, *parts, *output;
         const int32_t* ids;
@@ -911,6 +916,11 @@ private:
     bool capture_commit(std::string& err);
     bool self_commits(int T) const;
     bool restore_indexer_spare(int keep, std::string& err);
+    /// A solo T=1 segment window on the native expert path exposes the raw FirstMoE buffers;
+    /// reject any other window when an observer is installed, before capture begins.
+    bool first_moe_window(int T, std::string& err) const;
+    /// The shared-gate fusion eligibility at `n` rows for a window with expert plan `wide_lfuse`.
+    bool lfuse_on_n(int n, bool wide_lfuse) const;
     bool capture_commit_tree(std::string& err);
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     const cuda_provider::DeviceProviders* providers_ = nullptr;

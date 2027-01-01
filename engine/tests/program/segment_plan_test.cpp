@@ -1,10 +1,12 @@
-// Segment planning and probe comparisons. No device, model or file I/O.
+// Segment planning, window cursor and wire protocol rules. No device, model or file I/O.
 #include "strata/program/segment.hpp"
 #include "strata/program/segment_wire.hpp"
 #include "../../src/program/segment_crc.hpp"
-#include "../../src/program/segment_probe.hpp"
+#include "../../src/program/segment_service.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <span>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -14,7 +16,6 @@ using strata::program::SegmentRange;
 using strata::program::plan_ranges;
 using strata::program::validate_ranges;
 using strata::program::validate_range;
-namespace parity = strata::program::parity;
 
 static int failures = 0;
 static void expect(bool ok, const char* what) {
@@ -24,104 +25,6 @@ static void expect(bool ok, const char* what) {
     }
 }
 
-static void check_pages() {
-    strata::core::ConversationKv kv;
-    kv.page_size = 4;
-    kv.heads = 2;
-    kv.head_dim = 1;
-    std::vector<uint8_t> live;
-    std::string err;
-    for (int n : {1, 3, 4, 5, 7, 8, 2047, 2048, 2049}) {
-        kv.cells = (n + 3) / 4 * 4;
-        kv.k.resize((size_t) kv.cells * 4);
-        kv.k.visit(0, kv.k.size(), [](uint8_t* p, size_t size, size_t off) {
-            for (size_t i = 0; i < size; ++i) p[i] = (uint8_t) (off + i);
-            return true;
-        });
-        std::vector<uint8_t> expected;
-        for (int page = 0; page < kv.cells / 4; ++page)
-            for (int head = 0; head < 2; ++head)
-                for (int cell = 0; cell < 4 && page * 4 + cell < n; ++cell) {
-                    const int offset = page * 16 + head * 8 + cell * 2;
-                    expected.push_back((uint8_t) offset);
-                    expected.push_back((uint8_t) (offset + 1));
-                }
-        expect(parity::live_kv(kv.k, kv, n, live, err) && live == expected, "exclude padding separately per head");
-    }
-    kv.k.pop_back();
-    expect(!parity::live_kv(kv.k, kv, 2049, live, err), "truncated KV pool");
-    kv.head_dim = INT64_MAX;
-    expect(!parity::live_kv(kv.k, kv, 2049, live, err), "overflowing KV pool");
-}
-
-static void check_parity() {
-    std::string err;
-    parity::Result ref(5, 4, 2, true);
-    auto& rows = ref.boundary;
-    auto zero = [](float* p, size_t bytes) { std::memset(p, 0, bytes); return true; };
-    expect(!rows.append(1, 4, zero, err) && !rows.append(0, 3, zero, err), "gap or short first chunk");
-    expect(!rows.append(0, 4, [](float*, size_t) { return false; }, err), "failed residual copy");
-    for (float bad : {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
-        expect(!rows.append(0, 4, [bad](float* p, size_t) { p[0] = bad; return true; }, err), "non-finite rows");
-        ref.logits = {1, bad};
-        expect(!ref.predict(err), "non-finite logits");
-    }
-    expect(rows.append(0, 4, zero, err) && !ref.complete(err), "missing tail");
-    expect(!rows.append(0, 4, zero, err) && !rows.append(4, 2, zero, err), "overlap or excess rows");
-    expect(rows.append(4, 1, zero, err) && !rows.append(5, 1, zero, err), "4+1 exactly once");
-    ref.output = rows;
-    ref.state.push_back({3, "K", {1, 2, 3}});
-    ref.logits = {0, 2, 2};
-    expect(ref.predict(err) && ref.greedy == 1 && parity::compare(ref, ref, err), "equal results and first max tie");
-    auto mismatch = [&](auto mutate, const char* where) {
-        auto got = ref;
-        mutate(got);
-        expect(!parity::compare(ref, got, err) && err.find(where) != std::string::npos, where);
-    };
-    mismatch([](auto& r) { r.output.next--; }, "incomplete residual");
-    mismatch([](auto& r) { r.boundary.data[8] = -0.0f; }, "boundary row 4");
-    mismatch([](auto& r) { r.output.data[3] = 1; }, "output row 1");
-    mismatch([](auto& r) { r.state.clear(); }, "state tensor count");
-    mismatch([](auto& r) { r.state[0].layer++; }, "expected layer 3 K");
-    mismatch([](auto& r) { r.state[0].bytes[1] ^= 1; }, "layer 3 K byte 1");
-    mismatch([](auto& r) { r.logits[0] = 1; }, "logits"); // greedy unchanged
-    mismatch([](auto& r) { r.greedy++; }, "greedy ID");
-}
-
-static void check_snapshot_views() {
-    using strata::core::SessionIdentityBuilder;
-    strata::core::ConversationCheckpoint saved;
-    saved.gdn = {1, 2, 3, 4};
-    saved.tails = {10, 11};
-    SessionIdentityBuilder direct(42), owned(42);
-    parity::SnapshotCapture views{saved, true, &direct}, copies{saved, true, nullptr};
-    parity::Result streamed(0, 1, 1, false), retained(0, 1, 1, false);
-    auto capture = [&](parity::Result& out, parity::SnapshotCapture& target) {
-        parity::capture_field(out, &target, 2, "gdn", std::span(saved.gdn).subspan(1, 2));
-        const auto first = out.state.size();
-        out.state.push_back({3, "K", {5, 6}});
-        out.state.push_back({3, "V", {7, 8}});
-        out.state.push_back({3, "pooled", {9}});
-        target.observe_kv(std::span(out.state).subspan(first));
-        parity::capture_field(out, &target, 3, "tail", saved.tails);
-    };
-    capture(retained, copies);
-    capture(streamed, views);
-    expect(streamed.state.size() == 3 && streamed.state.front().name == "K" && streamed.state.back().name == "pooled",
-           "views retain only the materialized KV and pooled rows");
-    parity::Result reference(0, 1, 1, false);
-    parity::capture_field(reference, nullptr, 2, "gdn", saved.gdn);
-    saved.gdn[1] ^= 1;
-    saved.tails.clear();
-    streamed.state.clear();
-    for (const auto& tensor : retained.state) parity::observe(owned, tensor);
-    expect(reference.state.size() == 1 && reference.state.front().bytes[1] == 2 && retained.state.size() == 5 &&
-           retained.state.front().bytes[0] == 2 && retained.state.back().bytes.size() == 2,
-           "parity keeps independent copies");
-    expect(direct.digest() == owned.digest(), "views consume checkpoint and live KV in source order");
-    expect(views.copy_bytes == 0 && views.copy_ns == 0 && views.view_bytes == 4 &&
-           copies.copy_bytes == 4 && copies.view_bytes == 0, "exclude KV from checkpoint copy accounting");
-}
 
 static void check_windows() {
     using strata::program::WindowCursor;
@@ -201,19 +104,22 @@ static void check_wire() {
     Frame end{{id, 9, 7, 8, 0, Op::Drain}, Bytes(24)};
     put(end.data, 0, uint64_t{6}); put(end.data, 8, 2u);
     const auto header = encode(plan, second);
-    expect(header.size() == 80 && header[4] == 1 && header[6] == 5 && header[16] == 1 && header[32] == 9 &&
-           header[40] == 6 && header[48] == 6 && header[56] == 3 && header[60] == 1 && header[64] == 28,
-           "v1 byte offsets");
-    for (int i : {0, 4, 6, 8, 12, 16, 32, 40, 48, 56, 60, 64, 72, 76}) {
+    expect(header.size() == header::size && header[header::version] == 1 && header[header::op] == 5 &&
+           header[header::session] == 1 && header[header::epoch] == 9 && header[header::seq] == 6 &&
+           header[header::pos] == 6 && header[header::rows] == 3 && header[header::format] == 1 &&
+           header[header::bytes] == 28, "v1 byte offsets");
+    for (size_t i : {header::magic, header::version, header::op, header::flags, header::crc, header::session,
+                    header::epoch, header::seq, header::pos, header::rows, header::format, header::bytes,
+                    header::payload_crc, header::reserved}) {
         auto b = header;
         b[i] ^= 0x80;
         rejects([&] { decode(plan, b, id, 9); }, "damaged header");
-        if (i == 12 || i == 72) continue;
-        put(b, 12, 0u); put(b, 12, crc32c(b));
-        if (i != 40) rejects([&] { decode(plan, b, id, 9); }, "invalid rechecksummed field");
+        if (i == header::crc || i == header::payload_crc) continue;
+        put(b, header::crc, 0u); put(b, header::crc, crc32c(b));
+        if (i != header::seq) rejects([&] { decode(plan, b, id, 9); }, "invalid rechecksummed field");
     }
     auto b = header;
-    put(b, 64, UINT64_MAX); put(b, 12, 0u); put(b, 12, crc32c(b));
+    put(b, header::bytes, UINT64_MAX); put(b, header::crc, 0u); put(b, header::crc, crc32c(b));
     rejects([&] { decode(plan, b, id, 9); }, "oversized payload before allocation");
     rejects([&] { decode(plan, header, id, 10); }, "old epoch");
     rejects([&] { validate(plan, second, 0); }, "payload CRC");
@@ -239,7 +145,7 @@ static void check_wire() {
     for (auto& f : {start, chunk, tail, barrier, first, second, end}) {
         auto h = encode(plan, f);
         expect(decode(plan, h, id, 9) == f.label, "decode request");
-        validate(plan, f, get<uint32_t>(h, 72));
+        validate(plan, f, get<uint32_t>(h, header::payload_crc));
         if (f.label.op == Op::Verify) {
             auto wrong = f;
             put(wrong.data, 8, 2u);
@@ -270,11 +176,14 @@ static void check_wire() {
     layers.super = 8;
     layers.frame = 97;
     Frame offer{start.label, hello(layers)};
-    expect(offer.data.size() == 52 && get<uint32_t>(offer.data, 44) == 5 && get<uint32_t>(offer.data, 48) == 8,
+    expect(offer.data.size() == Plan::kHelloLayerBytes &&
+               get<uint32_t>(offer.data, Plan::Field::capability) == Plan::kCapLayer &&
+               get<uint32_t>(offer.data, Plan::Field::super) == 8,
            "layer-major capability and fixed layout");
     rejects([&] { decode(plan, encode(layers, offer), id, 9); }, "ordinary worker cannot accept fragments");
     rejects([&] { validate(layers, start, crc32c(start.data)); }, "no silent downgrade");
-    for (size_t field : {16, 20, 40, 44, 48}) {
+    for (size_t field : {Plan::Field::chunk, Plan::Field::prefill, Plan::Field::frame,
+                         Plan::Field::capability, Plan::Field::super}) {
         auto other = offer;
         other.data[field] ^= 1;
         rejects([&] { validate(layers, other, crc32c(other.data)); }, "wrong split or frame plan");
@@ -347,7 +256,9 @@ static void check_wire() {
     session.recovery = true;
     session.frame = 160;
     const Frame connected{start.label, hello(session)};
-    expect(get<uint32_t>(connected.data, 44) == 6 && connected.data.size() == 52, "recoverable layer plan");
+    expect(get<uint32_t>(connected.data, Plan::Field::capability) == Plan::kCapLayerRecovery &&
+               connected.data.size() == Plan::kHelloLayerBytes,
+           "recoverable layer plan");
     auto only = session;
     only.recovery = false;
     rejects([&] { validate(only, connected, crc32c(connected.data)); }, "prefill-only peer cannot enter windows");
@@ -430,6 +341,169 @@ static void check_wire() {
     rejects([&] { log.publish(deliver); }, "never resend an ambiguous delivery");
 }
 
+static void check_plan_table() {
+    using namespace strata::program::wire;
+    auto rejected = [](auto attempt) {
+        try { attempt(); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    Plan base{};
+    base.model = 0x1122334455667788ull;
+    base.cut = 3; base.context = 32; base.chunk = 4; base.prefill = 5;
+    base.vocab = 256; base.residual = 8; base.native = 16;
+
+    // Legal plan families: every capability code, hello length and optional field group in one table.
+    struct Combo { const char* name; Plan plan; uint32_t capability; Plan::HelloLayout layout; };
+    std::vector<Combo> combos;
+    combos.push_back({"base", base, Plan::kCapBase, {Plan::kHelloBaseBytes, false, false}});
+    auto base_recovery = base; base_recovery.recovery = true;
+    combos.push_back({"base recovery", base_recovery, Plan::kCapRecovery, {Plan::kHelloBaseBytes, false, false}});
+    auto service = base; service.service = true;
+    combos.push_back({"service eager", service, Plan::kCapService, {Plan::kHelloBaseBytes, false, false}});
+    auto service_deferred = service; service_deferred.recovery = true; service_deferred.defer_checks = true;
+    combos.push_back({"service deferred", service_deferred, Plan::kCapServiceDeferred, {Plan::kHelloBaseBytes, false, false}});
+    auto layer = base; layer.residual = 32; layer.prefill = 9; layer.super = 8; layer.frame = 97;
+    combos.push_back({"layer", layer, Plan::kCapLayer, {Plan::kHelloLayerBytes, false, true}});
+    auto layer_recovery = layer; layer_recovery.recovery = true; layer_recovery.frame = 160;
+    combos.push_back({"layer recovery", layer_recovery, Plan::kCapLayerRecovery, {Plan::kHelloLayerBytes, false, true}});
+    auto service_layer = base; service_layer.residual = 32; service_layer.service = true;
+    service_layer.recovery = true; service_layer.service_cap = 12; service_layer.frame = 97;
+    service_layer.service_prompt(13);
+    combos.push_back({"service layer", service_layer, Plan::kCapServiceLayer, {Plan::kHelloLayerBytes, false, true}});
+    auto service_layer_deferred = service_layer; service_layer_deferred.defer_checks = true;
+    combos.push_back({"service layer deferred", service_layer_deferred, Plan::kCapServiceLayerDeferred,
+                      {Plan::kHelloLayerBytes, false, true}});
+    auto service_layer_short = service_layer; service_layer_short.service_prompt(3);
+    combos.push_back({"service layer short prompt", service_layer_short, Plan::kCapServiceLayer,
+                      {Plan::kHelloLayerBytes, false, true}});
+    auto expert = base; expert.service = true; expert.recovery = true; expert.expert_pcie = true;
+    expert.expert_slots = 128; expert.placement = 0x123456789abcdef0ull;
+    combos.push_back({"expert", expert, Plan::kCapExpert, {Plan::kHelloExpertBytes, true, false}});
+    auto expert_deferred = expert; expert_deferred.defer_checks = true;
+    combos.push_back({"expert deferred", expert_deferred, Plan::kCapExpertDeferred, {Plan::kHelloExpertBytes, true, false}});
+    auto expert_static = expert; expert_static.expert_slots = 0; expert_static.placement = 0;
+    combos.push_back({"expert static", expert_static, Plan::kCapExpert, {Plan::kHelloExpertBytes, true, false}});
+
+    for (const auto& c : combos) {
+        c.plan.validate();
+        const auto bytes = hello(c.plan);
+        expect(bytes.size() == c.layout.bytes && c.plan.hello_bytes() == c.layout.bytes, c.name);
+        expect(get<uint32_t>(bytes, Plan::Field::capability) == c.capability &&
+               c.plan.capability() == c.capability, c.name);
+        const auto layout = c.plan.hello_layout();
+        expect(layout.bytes == c.layout.bytes && layout.expert == c.layout.expert &&
+               layout.layered == c.layout.layered, c.name);
+    }
+
+    // Field offsets and sizes come from Plan::Field, never copied literals.
+    struct FieldCase { const char* name; size_t offset, size; uint64_t expected; };
+    auto read_le = [](std::span<const uint8_t> bytes, size_t offset, size_t size) {
+        uint64_t value = 0;
+        for (size_t i = 0; i < size; ++i) value |= uint64_t(bytes[offset + i]) << (8 * i);
+        return value;
+    };
+    auto check_fields = [&](const Plan& p, const std::vector<FieldCase>& fields, const char* what) {
+        const auto bytes = hello(p);
+        size_t end = 0;
+        for (const auto& f : fields) {
+            expect(f.offset + f.size <= bytes.size(), what);
+            expect(read_le(bytes, f.offset, f.size) == f.expected, what);
+            end = std::max(end, f.offset + f.size);
+        }
+        expect(end == bytes.size(), "field table covers the whole hello frame");
+        const Session session{1};
+        const Label label{session, 9, 1, 0, 0, Op::Hello};
+        validate(p, Frame{label, bytes}, crc32c(bytes));
+        for (const auto& f : fields) {
+            auto changed = bytes;
+            changed[f.offset] ^= 0x80;
+            expect(rejected([&] { validate(p, Frame{label, changed}, crc32c(changed)); }),
+                   "changed plan field");
+        }
+    };
+    check_fields(base, {
+        {"model", Plan::Field::model, 8, base.model},
+        {"cut", Plan::Field::cut, 4, base.cut},
+        {"context", Plan::Field::context, 4, base.context},
+        {"chunk", Plan::Field::chunk, 4, base.chunk},
+        {"prefill", Plan::Field::prefill, 4, base.prefill},
+        {"vocab", Plan::Field::vocab, 4, base.vocab},
+        {"residual", Plan::Field::residual, 4, base.residual},
+        {"native", Plan::Field::native, 4, base.native},
+        {"window_width", Plan::Field::window_width, 4, base.window_width()},
+        {"frame", Plan::Field::frame, 4, base.frame},
+        {"capability", Plan::Field::capability, 4, base.capability()},
+    }, "base plan fields");
+    check_fields(layer, {
+        {"model", Plan::Field::model, 8, layer.model},
+        {"cut", Plan::Field::cut, 4, layer.cut},
+        {"context", Plan::Field::context, 4, layer.context},
+        {"chunk", Plan::Field::chunk, 4, layer.chunk},
+        {"prefill", Plan::Field::prefill, 4, layer.prefill},
+        {"vocab", Plan::Field::vocab, 4, layer.vocab},
+        {"residual", Plan::Field::residual, 4, layer.residual},
+        {"native", Plan::Field::native, 4, layer.native},
+        {"window_width", Plan::Field::window_width, 4, layer.window_width()},
+        {"frame", Plan::Field::frame, 4, layer.frame},
+        {"capability", Plan::Field::capability, 4, layer.capability()},
+        {"super", Plan::Field::super, 4, layer.super},
+    }, "layer plan fields");
+    check_fields(expert, {
+        {"model", Plan::Field::model, 8, expert.model},
+        {"cut", Plan::Field::cut, 4, expert.cut},
+        {"context", Plan::Field::context, 4, expert.context},
+        {"chunk", Plan::Field::chunk, 4, expert.chunk},
+        {"prefill", Plan::Field::prefill, 4, expert.prefill},
+        {"vocab", Plan::Field::vocab, 4, expert.vocab},
+        {"residual", Plan::Field::residual, 4, expert.residual},
+        {"native", Plan::Field::native, 4, expert.native},
+        {"window_width", Plan::Field::window_width, 4, expert.window_width()},
+        {"frame", Plan::Field::frame, 4, expert.frame},
+        {"capability", Plan::Field::capability, 4, expert.capability()},
+        {"expert_slots", Plan::Field::expert_slots, 4, expert.expert_slots},
+        {"placement", Plan::Field::placement, 8, expert.placement},
+    }, "expert plan fields");
+
+    // Illegal combinations, all refused by Plan::validate before any byte is written.
+    struct Invalid { const char* name; Plan plan; };
+    std::vector<Invalid> invalid;
+    auto bad_frame = base; bad_frame.frame = Plan::cap - 1;
+    invalid.push_back({"frame override outside layer-major", bad_frame});
+    auto stray_slots = base; stray_slots.expert_slots = 1;
+    invalid.push_back({"expert slots without GPU expert mode", stray_slots});
+    auto expert_noservice = expert; expert_noservice.service = false;
+    invalid.push_back({"GPU expert mode requires service recovery", expert_noservice});
+    auto expert_norecovery = expert; expert_norecovery.recovery = false;
+    invalid.push_back({"GPU expert mode requires recovery", expert_norecovery});
+    auto expert_rank = expert; expert_rank.expert_slots = 0;
+    invalid.push_back({"GPU placement without slots", expert_rank});
+    auto expert_layer = expert; expert_layer.super = 8;
+    invalid.push_back({"GPU expert mode cannot be layer-major", expert_layer});
+    auto cap_noservice = base; cap_noservice.service_cap = 4;
+    invalid.push_back({"service cap without service", cap_noservice});
+    auto no_service_recovery = service_layer; no_service_recovery.recovery = false;
+    invalid.push_back({"layer service requires recovery", no_service_recovery});
+    auto deferred_norecovery = service_deferred; deferred_norecovery.recovery = false;
+    invalid.push_back({"deferred checks require service recovery", deferred_norecovery});
+    auto misaligned = layer; misaligned.super = 7;
+    invalid.push_back({"layer-major super not a chunk multiple", misaligned});
+    auto small_window = layer_recovery; small_window.frame = 97;
+    invalid.push_back({"layer-major recovery frame too small", small_window});
+    auto stale_super = service_layer; stale_super.prefill = 21;
+    invalid.push_back({"layer service super must match the prompt", stale_super});
+    for (const auto& c : invalid)
+        expect(rejected([&] { hello(c.plan); }), c.name);
+
+    // Ack's reserved decision word is checked like Verify/Drain/Cancel.
+    const Frame drain{Label{Session{1}, 9, 1, 5, 0, Op::Drain}, Bytes(24)};
+    const auto ack_label = response(drain.label);
+    expect(ack_label.op == Op::Ack && shape(base, ack_label).bytes == base.decision_bytes(), "ack decision shape");
+    Frame ack{ack_label, Bytes(base.decision_bytes())};
+    validate(base, ack, crc32c(ack.data));
+    put(ack.data, 12, 1u);
+    expect(rejected([&] { validate(base, ack, crc32c(ack.data)); }), "ack reserved decision field");
+}
+
 static void check_service() {
     using namespace strata::program::wire;
     namespace service = strata::program::service;
@@ -451,7 +525,7 @@ static void check_service() {
     Plan plan{45, 3, 32, 4, 0, 256, 8, 16, true, true};
     Session session{1};
     Frame start{{session, 2, 1, 0, 0, Op::Hello}, hello(plan)};
-    put(start.data, 20, 5u);
+    put(start.data, Plan::Field::prefill, 5u);
     admit(plan, start, crc32c(start.data));
     expect(plan.prefill == 5, "admit new prompt length");
     auto demand = plan;
@@ -463,8 +537,10 @@ static void check_service() {
         auto request = start;
         request.label.op = kind;
         request.data = hello(cached);
-        expect(shape(cached, request.label).bytes == 60 && get<uint32_t>(request.data, 44) == 9 &&
-               get<uint32_t>(request.data, 48) == 128 && get<uint64_t>(request.data, 52) == cached.placement,
+        expect(shape(cached, request.label).bytes == Plan::kHelloExpertBytes &&
+               get<uint32_t>(request.data, Plan::Field::capability) == Plan::kCapExpert &&
+               get<uint32_t>(request.data, Plan::Field::expert_slots) == 128 &&
+               get<uint64_t>(request.data, Plan::Field::placement) == cached.placement,
                "GPU expert handshake layout");
         const auto crc = crc32c(request.data);
         validate(cached, request, crc);
@@ -482,7 +558,7 @@ static void check_service() {
     }
     auto gpu_offer = start;
     gpu_offer.data = hello(demand);
-    put(gpu_offer.data, 20, 0u);
+    put(gpu_offer.data, Plan::Field::prefill, 0u);
     rejects([&] { admit(cached, gpu_offer, crc32c(gpu_offer.data)); }, "no change of placement on new epoch");
     expect(cached.prefill == 5, "preserve prompt on failed admission");
     admit(demand, gpu_offer, crc32c(gpu_offer.data));
@@ -503,7 +579,8 @@ static void check_service() {
     rejects([&] { admit(plan, lazy, crc32c(lazy.data)); }, "reject deferred peer");
     deferred.service = false;
     rejects([&] { hello(deferred); }, "no deferred checks on reference probes");
-    for (auto [offset, value] : {std::pair{20, 32u}, {8, 2u}, {44, 2u}, {36, 8u}}) {
+    for (auto [offset, value] : {std::pair{Plan::Field::prefill, 32u}, {Plan::Field::cut, 2u},
+                                 {Plan::Field::capability, 2u}, {Plan::Field::window_width, 8u}}) {
         auto wrong = start;
         put(wrong.data, offset, value);
         rejects([&] { admit(plan, wrong, crc32c(wrong.data)); }, "refuse incompatible service plan");
@@ -524,8 +601,11 @@ static void check_service() {
     for (auto [rows, size] : {std::pair{25u, 12u}, {0u, 0u}, {3u, 0u}, {4u, 4u}, {13u, 8u}}) {
         client.service_prompt(rows);
         offer.data = hello(client);
-        expect(offer.data.size() == 52 && get<uint32_t>(offer.data, 44) == 7 && get<uint32_t>(offer.data, 36) == 1 &&
-               get<uint32_t>(offer.data, 48) == size, "service negotiates an even layout for this prompt only");
+        expect(offer.data.size() == Plan::kHelloLayerBytes &&
+               get<uint32_t>(offer.data, Plan::Field::capability) == Plan::kCapServiceLayer &&
+               get<uint32_t>(offer.data, Plan::Field::window_width) == 1 &&
+               get<uint32_t>(offer.data, Plan::Field::super) == size,
+               "service negotiates an even layout for this prompt only");
         admit(layers, offer, crc32c(offer.data));
         expect(layers.prefill == rows && layers.super == size, "admitted service prompt");
     }
@@ -533,7 +613,10 @@ static void check_service() {
     expect(shape(layers, {session, 2, 2, 0, 1, Op::Result}).bytes == 40, "single native result fits");
     rejects([&] { shape(layers, {session, 2, 2, 0, 2, Op::Verify}); }, "layer service is T=1 only");
     rejects([&] { shape(layers, {session, 2, 2, 0, 0, Op::Resume}); }, "layer service cannot resume");
-    for (auto [offset, value] : {std::pair{20u, 0u}, {40u, 96u}, {44u, 6u}, {44u, 8u}, {48u, 0u}, {48u, 12u}}) {
+    for (auto [offset, value] : {std::pair{Plan::Field::prefill, 0u}, {Plan::Field::frame, 96u},
+                                 {Plan::Field::capability, Plan::kCapLayerRecovery},
+                                 {Plan::Field::capability, Plan::kCapServiceLayerDeferred},
+                                 {Plan::Field::super, 0u}, {Plan::Field::super, 12u}}) {
         auto wrong = offer;
         put(wrong.data, offset, value);
         rejects([&] { admit(layers, wrong, crc32c(wrong.data)); }, "refuse inconsistent layer service plan");
@@ -541,7 +624,8 @@ static void check_service() {
     }
     client.defer_checks = true;
     offer.data = hello(client);
-    expect(get<uint32_t>(offer.data, 44) == 8, "deferred layer service");
+    expect(get<uint32_t>(offer.data, Plan::Field::capability) == Plan::kCapServiceLayerDeferred,
+               "deferred layer service");
     rejects([&] { admit(layers, offer, crc32c(offer.data)); }, "refuse deferred layer service on eager peer");
     layers.defer_checks = true;
     offer.label.op = Op::Status;
@@ -558,12 +642,10 @@ static void check_service() {
 }
 
 int main() {
+    check_plan_table();
     check_service();
     check_wire();
     check_windows();
-    check_pages();
-    check_parity();
-    check_snapshot_views();
     std::string err;
     std::vector<SegmentRange> r;
 

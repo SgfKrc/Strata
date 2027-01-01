@@ -1,5 +1,6 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/env_flag.hpp"
+#include "strata/kernels/e12_decode_contract.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
@@ -439,6 +440,39 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
 }
 }  // namespace
 
+bool conversation_indexer_spare_restore(const QsaState& st, const IndexerSpareRestore& plan, int64_t idx_dim,
+                                        const int32_t* block_pos_src, bool block_pos_host, cudaStream_t cs,
+                                        std::string& error) {
+    if (!plan.needed) return true;
+    if (plan.row < 0 || plan.row >= st.idx_pooled_rows || idx_dim <= 0 || !st.idx_pooled || !st.idx_dead ||
+        !st.idx_block_pos || !block_pos_src)
+        return fail(error, "invalid indexer spare restore target");
+    auto check = [&](cudaError_t e, const char* what) {
+        if (e == cudaSuccess) return true;
+        error = std::string("conversation snapshot ") + what + ": " + cudaGetErrorString(e);
+        return false;
+    };
+    if (!check(cudaMemcpyAsync(st.idx_pooled + plan.row * idx_dim, st.idx_dead, (size_t) idx_dim * sizeof(float),
+                               cudaMemcpyDeviceToDevice, cs), "indexer spare row copy") ||
+        !check(cudaMemcpyAsync(st.idx_block_pos, block_pos_src, sizeof(int32_t),
+                               block_pos_host ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice, cs),
+               "indexer spare block position copy"))
+        return false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (plan.shadow && st.idx_pooled_q8 != nullptr && st.idx_pooled_q8_meta != nullptr) {
+        try {
+            strata::kernels::e12_decode_quantize_pooled_rows(st.idx_pooled, st.idx_pooled_q8,
+                                                             st.idx_pooled_q8_meta, plan.row, 1, cs);
+        } catch (const std::exception& ex) {
+            return fail(error, ex.what());
+        }
+    }
+#else
+    (void) plan.shadow;
+#endif
+    return true;
+}
+
 bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState& ss,
                                   const ModelGeometry& g, std::string& error) {
     bool staged = false;
@@ -491,21 +525,16 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_dead, cdead.data() + j * z.dead, z.dead, error) ||
             !copy(st.idx_block_pos, cblock_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
         if (!c.ids.empty() && !st.idx_pooled_shared) {
-            const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!copy(st.idx_pooled + row * g.idx_key_dim, cdead.data() + j * z.dead, z.dead, error)) return false;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
-            if (st.idx_pooled_q8 != nullptr && st.idx_pooled_q8_meta != nullptr) {
-                cudaStream_t cs = nullptr;
-                const cudaError_t se = conversation_detail::private_stream(cs);
-                if (se != cudaSuccess) return fail(error, cudaGetErrorString(se));
-                try {
-                    strata::kernels::e12_decode_quantize_pooled_rows(st.idx_pooled, st.idx_pooled_q8,
-                                                                     st.idx_pooled_q8_meta, (int64_t) row, 1, cs);
-                } catch (const std::exception& ex) {
-                    return fail(error, ex.what());
-                }
-            }
-#endif
+            const bool shadow = st.idx_pooled_q8 != nullptr && st.idx_pooled_q8_meta != nullptr;
+            const auto spare = indexer_spare_checkpoint((int64_t) c.ids.size(),
+                strata::kernels::qsa_real_shapes().idx_block, shadow);
+            cudaStream_t cs = nullptr;
+            const cudaError_t se = conversation_detail::private_stream(cs);
+            if (se != cudaSuccess) return fail(error, cudaGetErrorString(se));
+            if (!conversation_indexer_spare_restore(
+                    st, spare, g.idx_key_dim,
+                    reinterpret_cast<const int32_t*>(cblock_pos.data() + j * z.block_pos), true, cs, error))
+                return false;
         }
     }
     const size_t tokens = c.ids.size();
@@ -536,25 +565,19 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
         if (!acopy(b.idx_tail, a.idx_tail, zf.tail) || !acopy(b.idx_dead, a.idx_dead, zf.dead) ||
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty() && !b.idx_pooled_shared) {   // restore writes the saved `dead` row into the pooled row the next token fills
-            const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
-            if (b.idx_pooled_q8 != nullptr && b.idx_pooled_q8_meta != nullptr) {
-                cudaStream_t cs = nullptr;
-                const cudaError_t se = conversation_detail::private_stream(cs);
-                if (se != cudaSuccess) return fail(error, cudaGetErrorString(se));
-                try {
-                    strata::kernels::e12_decode_quantize_pooled_rows(b.idx_pooled, b.idx_pooled_q8,
-                                                                     b.idx_pooled_q8_meta, (int64_t) row, 1, cs);
-                } catch (const std::exception& ex) {
-                    return fail(error, ex.what());
-                }
-                if (!queued) {
-                    const cudaError_t sy = cudaStreamSynchronize(cs);
-                    if (sy != cudaSuccess) return fail(error, cudaGetErrorString(sy));
-                }
+            const bool shadow = b.idx_pooled_q8 != nullptr && b.idx_pooled_q8_meta != nullptr;
+            const auto spare = indexer_spare_checkpoint((int64_t) ids.size(),
+                strata::kernels::qsa_real_shapes().idx_block, shadow);
+            cudaStream_t cs = nullptr;
+            const cudaError_t se = conversation_detail::private_stream(cs);
+            if (se != cudaSuccess) return fail(error, cudaGetErrorString(se));
+            if (!conversation_indexer_spare_restore(
+                    b, spare, g.idx_key_dim, reinterpret_cast<const int32_t*>(a.idx_block_pos), false, cs, error))
+                return false;
+            if (!queued) {
+                const cudaError_t sy = cudaStreamSynchronize(cs);
+                if (sy != cudaSuccess) return fail(error, cudaGetErrorString(sy));
             }
-#endif
         }
     }
     const size_t tokens = ids.size();

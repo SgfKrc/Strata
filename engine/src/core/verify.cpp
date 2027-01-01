@@ -9,6 +9,8 @@
 #define STRATA_VERIFY_HGL 1
 #endif
 #include "strata/core/batch_rows.hpp"
+#include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/indexer_spare_rule.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -227,6 +229,7 @@ using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
 inline bool g_lfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE"); return v != nullptr && v[0] == '1'; }(); return on; }
+inline bool dec_batch_env() { static const bool on = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }(); return on; }
 // STRATA_ROUTE_RESIDENT=<margin logits> (+ STRATA_ROUTE_RESIDENT_RANKS=lo-hi, default 6-9): residency-biased routing.
 struct RouteResidentCfg;
 RouteResidentCfg& route_resident_cfg();
@@ -2277,6 +2280,70 @@ bool Verifier::self_commits(int T) const {
     return T == 1 && !segment_commit_ && !always_publish_ && one_token_self_commit() && !STRATA_QFUSE_BLOCKS_SELF_COMMIT();
 }
 
+bool Verifier::lfuse_on_n(int n, bool wide_lfuse) const {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if ((strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_LFUSE", true)) ||
+        strata::core::kqp_amd_dec())
+        return ar_on() && strata::kernels::native_moe_combine_enabled() && dec_batch_env() && n >= 1 && n <= 32 &&
+               strata::kernels::shared_expert_native_bf16_enabled();
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (strata::core::kqp_cuda_active()) {
+        const char* v = std::getenv("STRATA_LFUSE");
+        if (v == nullptr || v[0] == '\0' || v[0] != '0')
+            return ar_on() && strata::kernels::native_moe_combine_enabled() && dec_batch_env() && n >= 1 && n <= 16 &&
+                   strata::kernels::shared_expert_native_bf16_enabled();
+    }
+#endif
+    const int lfuse_max_n = strata::core::wide_lfuse_16_max_n(strata::kernels::kVerifyMaxT, wide_lfuse);
+    const int sh_w64_min_t =
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+        wide_lfuse ? strata::kernels::shared_expert_w64_tc_min_tok() : 0;
+#else
+        0;
+#endif
+#ifdef STRATA_Q4_OPT
+    return g_lfuse() && ar_on() && strata::kernels::native_moe_combine_enabled() && dec_batch_env() &&
+           (n > 1 || strata::core::q4_opt_enabled()) && n <= lfuse_max_n &&
+           !strata::core::wide_lfuse_16_blocked_by_sh_w64_tc(n, sh_w64_min_t) &&
+           strata::kernels::shared_expert_native_bf16_enabled();
+#else
+    return g_lfuse() && ar_on() && strata::kernels::native_moe_combine_enabled() && dec_batch_env() && n > 1 &&
+           n <= lfuse_max_n && !strata::core::wide_lfuse_16_blocked_by_sh_w64_tc(n, sh_w64_min_t) &&
+           strata::kernels::shared_expert_native_bf16_enabled();
+#endif
+}
+
+// The layer-0 FirstMoE observer reads the raw expert buffers.  Its invariants: T==1 means one
+// row group and no combined-hits path (combine_hits_ok needs n > 1); the shared-gate fusion
+// (including q4_lite's n==1 path) and the HIP R9700 atomic combine are refused here, so
+// sg_gated_/moe_ac_done_ stay false; segment_commit_, the native expert layout, nat_xq_ and
+// layer 0 being owned are fixed before the window is captured.
+bool Verifier::first_moe_window(int T, std::string& err) const {
+    if (!first_moe_) return true;
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+    const bool wide_lfuse = provider_ != nullptr && provider_->wide();
+#else
+    const bool wide_lfuse = strata::core::wide_lfuse_16_enabled();
+#endif
+    const WeightRef* gate = wt_ != nullptr ? wt_->find("ffn_gate_inp_shexp.weight") : nullptr;
+    const bool shared_gate_fuses = lfuse_on_n(1, wide_lfuse) && g_lfuse_gate() && gate != nullptr &&
+                                   gate->kind == WeightKind::Bf16InF32 && gate->data != nullptr;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    const bool hip_atomic_possible = strata::core::q4_opt_enabled() && ar_on();
+#else
+    const bool hip_atomic_possible = false;
+#endif
+    if (T != 1 || !segment_commit_ || batch_rec_ || tree_rec_ || has_active_tree() ||
+        remote_opt_ != nullptr || !(lb_ <= 0 && 0 < le_) || nat_xq_ == nullptr ||
+        !strata::kernels::cpu::expert_layout().native || shared_gate_fuses || hip_atomic_possible) {
+        err = "verify: the first-MoE observer requires a solo T=1 segment window on the native expert path "
+              "with materialized expert parts";
+        return false;
+    }
+    return true;
+}
+
 // ================================ THE WINDOW, AS CAPTURED ================================
 //
 // Plan v0.3 P6 (split window): with `groups_ == 2` the window's tokens are cut into two groups A = [0, T/2 up) and
@@ -2359,7 +2426,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
     const bool self_commit = !batch_rec_ && self_commits(T);
-    static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    const bool dec_batch = dec_batch_env();
     // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
     // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,
     // a streamed K/V's resolve and the attention once per run instead of once per row.  They are the same kernels with
@@ -2417,33 +2484,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
         0;
 #endif
-    auto lfuse_on = [&](int n) {
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        if ((strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_LFUSE", true)) ||
-            strata::core::kqp_amd_dec()) {
-            return ar_on() && native_moe_combine_enabled() && dec_batch && n >= 1 && n <= 32 &&
-                   shared_expert_native_bf16_enabled();
-        }
-#endif
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-        if (strata::core::kqp_cuda_active()) {
-            const char* v = std::getenv("STRATA_LFUSE");
-            if (v == nullptr || v[0] == '\0' || v[0] != '0') {
-                return ar_on() && native_moe_combine_enabled() && dec_batch && n >= 1 && n <= 16 &&
-                       shared_expert_native_bf16_enabled();
-            }
-        }
-#endif
-#ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite shape also fuses a one-row window (n >= 1; the gate / up pair bit stays n > 1)
-        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && (n > 1 || strata::core::q4_opt_enabled()) && n <= lfuse_max_n &&
-               !strata::core::wide_lfuse_16_blocked_by_sh_w64_tc(n, sh_w64_min_t) &&
-               shared_expert_native_bf16_enabled();
-#else
-        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && n > 1 && n <= lfuse_max_n &&
-               !strata::core::wide_lfuse_16_blocked_by_sh_w64_tc(n, sh_w64_min_t) &&
-               shared_expert_native_bf16_enabled();
-#endif
-    };
+    auto lfuse_on = [&](int n) { return lfuse_on_n(n, wide_lfuse); };
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     if (moe_plan.groups != G || moe_plan.resident != ar_on()) {
         err = "verify: stale MoE window plan";
@@ -5452,10 +5493,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         }
         if (l == 0 && first_moe_) {
-            if (T != 1 || !segment_commit_ || !lay.native || !nat_xq_ || hits_in_combine || sg_gated_[grp] ||
-                moe_ac_done_[grp] || remote_opt_ ||
-                !first_moe_({mixed_, w_, shared_, parts_out, bo_, ids_, nat_xq_}, cs)) {
-                err = "verify: expected a native single-row segment with materialized expert parts";
+            // first_moe_window() rejected every window whose configuration cannot expose the raw
+            // parts, so this call observes the layer-0 buffers without changing normal execution.
+            if (!first_moe_({mixed_, w_, shared_, parts_out, bo_, ids_, nat_xq_}, cs)) {
+                err = "verify: first-MoE observer rejected the layer-0 buffers";
                 return false;
             }
         }
@@ -5973,6 +6014,7 @@ bool Verifier::capture(int T, std::string& err) {
         ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
         : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
     if (exec_t != nullptr) return true;
+    if (!first_moe_window(T, err)) return false;
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
@@ -7949,23 +7991,23 @@ bool Verifier::commit_tree(const int32_t* path, int n_keep, std::string& err) {
 
 // For linear text the indexer appends with pos_base=0. Replaying a full block already
 // publishes its spare. If only rejected tokens completed a block, replay never touches
-// the old spare, now occupied by a rejected key. Restore it as checkpoint_restore does.
+// the old spare, now occupied by a rejected key. Restore it as checkpoint_restore does,
+// through the same shared rule and helper (float row, E12 shadow and idx_block_pos together).
 bool Verifier::restore_indexer_spare(int keep, std::string& err) {
     const int64_t block = shapes_of(*g_).idx_block;
-    const int64_t row = (last_pos0_ + keep) / block;
-    if (row != last_pos0_ / block || row == (last_pos0_ + last_t_) / block) return true;
+    const auto rewind = indexer_spare_rewind(last_pos0_, last_t_, keep, block, false);
+    if (!rewind.needed) return true;
     // One of the four trailing mapped words, outside the graph's [keep, last, positions] input.
     auto* pos = h_commit_ + 2 + max_t_;
-    *pos = (int32_t) (row == 0 ? 0 : (row - 1) * block);
+    *pos = (int32_t) rewind.block_pos;
     int64_t qi = ss_->qsa_ord0;
     for (int64_t layer = lb_; layer < le_; ++layer) {
         if (!is_qsa_layer(*g_, layer)) continue;
         const auto& st = ss_->qsa_states[qi++];
-        if (row >= st.idx_pooled_rows ||
-            cudaMemcpyAsync(st.idx_pooled + row * g_->idx_key_dim, st.idx_dead, g_->idx_key_dim * sizeof(float),
-                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-            cudaMemcpyAsync(st.idx_block_pos, pos, sizeof(*pos), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-            err = "verify: cannot restore segment indexer after partial commit";
+        auto plan = rewind;
+        plan.shadow = st.idx_pooled_q8 != nullptr && st.idx_pooled_q8_meta != nullptr;
+        if (!conversation_indexer_spare_restore(st, plan, g_->idx_key_dim, pos, true, cs_, err)) {
+            err = "verify: cannot restore segment indexer after partial commit: " + err;
             return false;
         }
     }
@@ -8193,6 +8235,10 @@ static bool try_graph_exec_update(cudaGraphExec_t exec, cudaGraph_t graph) {
 }
 
 bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cudaGraph_t& graph, std::string& err) {
+    if (first_moe_) {
+        err = "verify: the first-MoE observer requires a solo T=1 segment window, not a batch window";
+        return false;
+    }
 #if defined(STRATA_PAIRED_Q8_BUILD) && STRATA_VERIFY_MAX_T == 32 && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     // Scope the choice to graph recording. Existing executables keep their
     // baked entry points for the lifetime of the immutable process policy.

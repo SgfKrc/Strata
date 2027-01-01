@@ -8,6 +8,8 @@
 // Pure: no GPU, no environment read.
 #pragma once
 
+#include "strata/core/lm_even_rule.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -15,15 +17,10 @@
 
 namespace strata::prefill {
 
+using strata::core::lm_even_size;
+
 inline int lm_stage_slots(int ring, int allocated, int group) {
     return ring < group ? std::min(allocated, 2 * group) : ring;
-}
-
-inline int64_t lm_even_size(int64_t rows, int64_t chunk, int64_t cap) {
-    if (rows <= 0 || chunk <= 0 || cap <= 0) return 0;
-    const int64_t blocks = 1 + (rows - 1) / cap;
-    const int64_t chunks = 1 + (rows - 1) / blocks / chunk;
-    return chunks > cap / chunk ? cap : chunks * chunk;
 }
 
 /// the experts per layer the walk loops over: the model's, capped at the compiled shape's (the tables are sized for that many at most)

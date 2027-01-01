@@ -2,8 +2,8 @@
 // CRC32C and must be validated before allocating a payload or advancing a stage.
 #pragma once
 
+#include "strata/core/lm_even_rule.hpp"
 #include "strata/kernels/window_limits.hpp"
-#include "strata/prefill/lm_walk_rule.hpp"
 
 #include <algorithm>
 #include <array>
@@ -17,12 +17,33 @@
 
 namespace strata::program::wire {
 using Bytes = std::vector<uint8_t>;
-using Header = std::array<uint8_t, 80>;
+namespace header {
+// v1 frame header offsets.  encode/decode and the tests name these, never raw constants.
+inline constexpr size_t size = 80;
+inline constexpr size_t magic = 0;
+inline constexpr size_t version = 4;
+inline constexpr size_t op = 6;
+inline constexpr size_t flags = 8;
+inline constexpr size_t crc = 12;
+inline constexpr size_t session = 16;
+inline constexpr size_t epoch = 32;
+inline constexpr size_t seq = 40;
+inline constexpr size_t pos = 48;
+inline constexpr size_t rows = 56;
+inline constexpr size_t format = 60;
+inline constexpr size_t bytes = 64;
+inline constexpr size_t payload_crc = 72;
+inline constexpr size_t reserved = 76;
+}  // namespace header
+using Header = std::array<uint8_t, header::size>;
 using Session = std::array<uint8_t, 16>;
 enum class Op : uint16_t {
     Hello = 1, Ready, Prefill, Hidden, Verify, Result, Drain, Ack, Status, State, Cancel, Close, Resume, Quit, Closed
 };
 enum class Format : uint32_t { Control, Ids, Residual, Native };
+inline void require(bool ok, const char* reason) {
+    if (!ok) throw std::runtime_error(reason);
+}
 struct Plan {
     uint64_t model;
     uint32_t cut, context, chunk, prefill, vocab, residual, native;  // row sizes in bytes
@@ -35,8 +56,58 @@ struct Plan {
     bool expert_pcie = false;
     uint32_t expert_slots = 0;
     uint64_t placement = 0;
+
+    // v1 wire layout.  The fixed fields come first; one optional group follows at `option`:
+    // the layer-major `super` (hello_bytes 52) or the GPU-expert `expert_slots` + `placement`
+    // (hello_bytes 60).  The base plan is 48 bytes.  Keep these offsets in step with hello()
+    // and decode(): the v1 bytes are a compatibility contract.
+    struct Field {
+        static constexpr size_t model = 0;
+        static constexpr size_t cut = 8;
+        static constexpr size_t context = 12;
+        static constexpr size_t chunk = 16;
+        static constexpr size_t prefill = 20;
+        static constexpr size_t vocab = 24;
+        static constexpr size_t residual = 28;
+        static constexpr size_t native = 32;
+        static constexpr size_t window_width = 36;
+        static constexpr size_t frame = 40;
+        static constexpr size_t capability = 44;
+        static constexpr size_t option = 48;      // super, or expert_slots
+        static constexpr size_t super = option;
+        static constexpr size_t expert_slots = option;
+        static constexpr size_t placement = 52;
+    };
+    static constexpr uint32_t kHelloBaseBytes = 48;
+    static constexpr uint32_t kHelloLayerBytes = 52;
+    static constexpr uint32_t kHelloExpertBytes = 60;
+    // v1 capability codes: one per plan family and policy, not an arithmetic combination.
+    enum : uint32_t {
+        kCapBase = 1,
+        kCapRecovery = 2,
+        kCapService = 3,
+        kCapServiceDeferred = 4,
+        kCapLayer = 5,
+        kCapLayerRecovery = 6,
+        kCapServiceLayer = 7,
+        kCapServiceLayerDeferred = 8,
+        kCapExpert = 9,
+        kCapExpertDeferred = 10,
+    };
+
+    struct HelloLayout {
+        uint32_t bytes;
+        bool expert;   // option group is expert_slots + placement
+        bool layered;  // option group is super
+    };
+    HelloLayout hello_layout() const {
+        if (expert_pcie) return {kHelloExpertBytes, true, false};
+        if (super || service_cap) return {kHelloLayerBytes, false, true};
+        return {kHelloBaseBytes, false, false};
+    }
     uint32_t service_size(uint32_t rows) const {
-        return service_cap && rows >= chunk ? uint32_t(prefill::lm_even_size(rows, chunk, service_cap)) : 0;
+        return service_cap && rows >= chunk
+            ? uint32_t(strata::core::lm_even_size(rows, chunk, service_cap)) : 0;
     }
     void service_prompt(uint32_t rows) {
         prefill = rows;
@@ -47,13 +118,46 @@ struct Plan {
     uint32_t window_width() const { return prefill_only() ? 0u : service ? 1u : width; }
     bool fragmented() const { return residual && std::min(super, prefill) > frame / residual; }
     uint32_t split_position() const { return fragmented() && prefill > super && prefill - super > frame / residual ? super : 0; }
-    uint32_t hello_bytes() const { return expert_pcie ? 60 : super || service_cap ? 52 : 48; }
+    uint32_t hello_bytes() const { return hello_layout().bytes; }
     uint32_t capability() const {
-        if (expert_pcie) return 9u + uint32_t(defer_checks);
-        if (service) return (service_cap ? 7u : 3u) + uint32_t(defer_checks);
-        return (super ? 5u : 1u) + uint32_t(recovery);
+        if (expert_pcie) return defer_checks ? kCapExpertDeferred : kCapExpert;
+        if (service) return service_cap
+            ? (defer_checks ? kCapServiceLayerDeferred : kCapServiceLayer)
+            : (defer_checks ? kCapServiceDeferred : kCapService);
+        return super ? (recovery ? kCapLayerRecovery : kCapLayer) : (recovery ? kCapRecovery : kCapBase);
     }
     size_t decision_bytes() const { return recovery ? 24 : 16; }
+    /// Checks the field group and the legal combinations of the v1 plan.  Throws on an invalid
+    /// plan; `hello()` calls it before writing any byte.
+    void validate() const {
+        require(!defer_checks || (service && recovery), "deferred checks require service recovery");
+        const auto layout = hello_layout();
+        if (layout.expert) {
+            require(service && recovery && !super && !service_cap && (expert_slots || !placement),
+                    "invalid GPU expert service plan");
+        } else {
+            require(!expert_slots && !placement, "unexpected expert placement");
+        }
+        if (layout.layered) {
+            if (service_cap) {
+                require(service && recovery && chunk && service_cap <= context && !(service_cap % chunk) &&
+                        super == service_size(prefill), "invalid layer-major service layout");
+                require(super || uint64_t(prefill) * residual <= frame, "short prompt exceeds frame cap");
+            } else {
+                require(!service && prefill >= chunk, "invalid layer-major prompt");
+            }
+            require(chunk && prefill <= context &&
+                    super <= context && !(super % chunk) && residual && !(residual % 4) &&
+                    frame >= layout.bytes && frame >= residual && frame <= cap &&
+                    super <= frame / 4, "invalid layer-major plan");
+            if (recovery)
+                require(prefill < context && native &&
+                        decision_bytes() + uint64_t(window_width()) * native <= frame,
+                        "frame cannot hold a native verification window");
+        } else {
+            require(frame == cap, "frame override requires layer-major prefill");
+        }
+    }
 };
 struct Label {
     Session session;
@@ -67,10 +171,6 @@ struct Frame {
     Bytes data;
     bool operator==(const Frame&) const = default;
 };
-
-inline void require(bool ok, const char* reason) {
-    if (!ok) throw std::runtime_error(reason);
-}
 
 // Same platform contract as conversation_file.cpp. Copy individual fields,
 // including unaligned words, never compiler padding or a host pointer.
@@ -101,34 +201,23 @@ inline uint32_t crc32c(std::span<const uint8_t> bytes, uint32_t crc = 0) {
 }
 
 inline Bytes hello(const Plan& p) {
-    Bytes b(p.hello_bytes());
-    put(b, 0, p.model);
-    put(b, 8, p.cut); put(b, 12, p.context); put(b, 16, p.chunk); put(b, 20, p.prefill);
-    put(b, 24, p.vocab); put(b, 28, p.residual); put(b, 32, p.native);
-    require(!p.defer_checks || (p.service && p.recovery), "deferred checks require service recovery");
-    if (p.expert_pcie) {
-        require(p.service && p.recovery && !p.super && !p.service_cap && (p.expert_slots || !p.placement),
-                "invalid GPU expert service plan");
-        put(b, 48, p.expert_slots);
-        put(b, 52, p.placement);
-    } else require(!p.expert_slots && !p.placement, "unexpected expert placement");
-    if (p.super || p.service_cap) {
-        if (p.service_cap) {
-            require(p.service && p.recovery && p.chunk && p.service_cap <= p.context && !(p.service_cap % p.chunk) &&
-                    p.super == p.service_size(p.prefill), "invalid layer-major service layout");
-            require(p.super || uint64_t(p.prefill) * p.residual <= p.frame, "short prompt exceeds frame cap");
-        } else require(!p.service && p.prefill >= p.chunk, "invalid layer-major prompt");
-        require(p.chunk && p.prefill <= p.context &&
-                p.super <= p.context && !(p.super % p.chunk) && p.residual && !(p.residual % 4) &&
-                p.frame >= p.hello_bytes() && p.frame >= p.residual && p.frame <= p.cap &&
-                p.super <= p.frame / 4, "invalid layer-major plan");
-        if (p.recovery) require(p.prefill < p.context && p.native &&
-                                p.decision_bytes() + uint64_t(p.window_width()) * p.native <= p.frame,
-                                "frame cannot hold a native verification window");
-        put(b, 48, p.super);
-    } else require(p.frame == p.cap, "frame override requires layer-major prefill");
-    put(b, 36, p.window_width()); put(b, 40, p.frame);
-    put(b, 44, p.capability());
+    p.validate();
+    const auto layout = p.hello_layout();
+    Bytes b(layout.bytes);
+    put(b, Plan::Field::model, p.model);
+    put(b, Plan::Field::cut, p.cut); put(b, Plan::Field::context, p.context);
+    put(b, Plan::Field::chunk, p.chunk); put(b, Plan::Field::prefill, p.prefill);
+    put(b, Plan::Field::vocab, p.vocab); put(b, Plan::Field::residual, p.residual);
+    put(b, Plan::Field::native, p.native);
+    if (layout.expert) {
+        put(b, Plan::Field::expert_slots, p.expert_slots);
+        put(b, Plan::Field::placement, p.placement);
+    } else if (layout.layered) {
+        put(b, Plan::Field::super, p.super);
+    }
+    put(b, Plan::Field::window_width, p.window_width());
+    put(b, Plan::Field::frame, p.frame);
+    put(b, Plan::Field::capability, p.capability());
     return b;
 }
 struct Shape { Format format; uint64_t bytes; };
@@ -202,25 +291,27 @@ inline Header encode(const Plan& p, const Label& h, std::span<const uint8_t> dat
     const auto s = shape(p, h);
     require(data.size() == s.bytes && s.bytes <= p.frame && s.bytes <= p.cap, "incorrect payload size");
     Header b{'K','S','T','R'};
-    put<uint16_t>(b, 4, 1); put(b, 6, h.op); put(b, 16, h.session);
-    put(b, 32, h.epoch); put(b, 40, h.seq); put(b, 48, h.pos);
-    put(b, 56, h.rows); put(b, 60, s.format); put(b, 64, s.bytes);
-    put(b, 72, crc32c(data)); put(b, 12, crc32c(b));
+    put<uint16_t>(b, header::version, 1); put(b, header::op, h.op); put(b, header::session, h.session);
+    put(b, header::epoch, h.epoch); put(b, header::seq, h.seq); put(b, header::pos, h.pos);
+    put(b, header::rows, h.rows); put(b, header::format, s.format); put(b, header::bytes, s.bytes);
+    put(b, header::payload_crc, crc32c(data)); put(b, header::crc, crc32c(b));
     return b;
 }
 inline Header encode(const Plan& p, const Frame& f) { return encode(p, f.label, f.data); }
 inline Label decode(const Plan& p, Header b, const Session& session, uint64_t epoch) {
-    const auto crc = get<uint32_t>(b, 12);
-    put(b, 12, 0u);
-    require(crc32c(b) == crc && std::memcmp(b.data(), "KSTR", 4) == 0 && get<uint16_t>(b, 4) == 1,
+    const auto crc = get<uint32_t>(b, header::crc);
+    put(b, header::crc, 0u);
+    require(crc32c(b) == crc && std::memcmp(b.data(), "KSTR", 4) == 0 && get<uint16_t>(b, header::version) == 1,
             "bad header CRC, magic or version");
-    require(!get<uint32_t>(b, 8) && !get<uint32_t>(b, 76), "unsupported flags or reserved field");
-    Label h{get<Session>(b, 16), get<uint64_t>(b, 32), get<uint64_t>(b, 40), get<uint64_t>(b, 48),
-            get<uint32_t>(b, 56), get<Op>(b, 6)};
+    require(!get<uint32_t>(b, header::flags) && !get<uint32_t>(b, header::reserved),
+            "unsupported flags or reserved field");
+    Label h{get<Session>(b, header::session), get<uint64_t>(b, header::epoch),
+            get<uint64_t>(b, header::seq), get<uint64_t>(b, header::pos),
+            get<uint32_t>(b, header::rows), get<Op>(b, header::op)};
     require(h.session == session && h.epoch == epoch, "wrong session or epoch");
     const auto s = shape(p, h);
-    require(get<Format>(b, 60) == s.format && get<uint64_t>(b, 64) == s.bytes && s.bytes <= p.frame && s.bytes <= p.cap,
-            "invalid format or payload length");
+    require(get<Format>(b, header::format) == s.format && get<uint64_t>(b, header::bytes) == s.bytes &&
+            s.bytes <= p.frame && s.bytes <= p.cap, "invalid format or payload length");
     return h;
 }
 inline void validate(const Plan& p, const Frame& f, uint32_t crc) {
@@ -228,7 +319,7 @@ inline void validate(const Plan& p, const Frame& f, uint32_t crc) {
     require(f.data.size() == s.bytes && crc32c(f.data) == crc, "payload length or CRC");
     const auto op = f.label.op;
     if (op == Op::Hello || op == Op::Ready || op == Op::Status) require(f.data == hello(p), "model or plan mismatch");
-    if (op == Op::Verify || op == Op::Drain || op == Op::Cancel)
+    if (op == Op::Verify || op == Op::Drain || op == Op::Ack || op == Op::Cancel)
         require(!get<uint32_t>(f.data, 12), "reserved decision field");
     if (s.format == Format::Control) return;
     const size_t start = op == Op::Verify || op == Op::Result ? p.decision_bytes() : 0;

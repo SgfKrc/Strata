@@ -2,6 +2,7 @@
 
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/indexer_spare_rule.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 
@@ -115,6 +116,13 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, S
 // `queued`: the copies are only queued (the private copy stream), and the caller synchronizes the device after too.
 bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
                                   const ModelGeometry& g, std::string& error, bool queued = false);
+/// The one QSA indexer spare restore shared by checkpoint restore / copy and Verifier::commit.
+/// Copies `idx_dead` into `idx_pooled[plan.row]`, re-quantizes that row's E12 shadow when present,
+/// and writes `idx_block_pos` from `block_pos_src` (`block_pos_host`: host memory, else device
+/// memory).  Ordered on `stream`; the caller keeps `block_pos_src` valid until `stream` completes.
+bool conversation_indexer_spare_restore(const QsaState& state, const IndexerSpareRestore& plan, int64_t idx_dim,
+                                        const int32_t* block_pos_src, bool block_pos_host, cudaStream_t stream,
+                                        std::string& error);
 
 struct ConversationView {
     const std::vector<int32_t>& ids;
