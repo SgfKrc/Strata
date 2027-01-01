@@ -31,7 +31,7 @@ public:
     bool enable_swaps(core::ExpertCache& cache, std::string& err);
     bool queue_swaps(int limit, std::string& err);
     std::span<const Swap> queued() const { return pending_; }
-    bool resolve_swaps(bool publish, std::string& err);
+    bool resolve_swaps(bool publish, std::string& err, uint64_t* wait_ns = nullptr);
     bool check_residency(std::span<const int32_t> expected, std::string& err) const;
     bool chain(SegmentWindow& tail, std::string& err);
     // After restoring the session, including its indexer, outside a pending window.

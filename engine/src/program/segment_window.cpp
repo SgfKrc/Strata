@@ -224,8 +224,8 @@ bool SegmentWindow::enable_swaps(core::ExpertCache& cache, std::string& err) {
 #endif
     if (!seg_ || !cursor_.idle() || adaptive_ || next_ || native_input_ || !cache.valid() || cache.sealed() ||
         cache.device_slot(0) != dispatch_.cache_base || seg_->expert_storage().resident_bytes ||
-        !dispatch_.plan || dispatch_.pcie_num || dispatch_.fetch_admit || dispatch_.experts) {
-        err = "window: swaps need a fresh standalone cache with file-backed CPU misses";
+        !dispatch_.plan || dispatch_.pcie_num != (dma_ ? 256 : 0) || dispatch_.fetch_admit || dispatch_.experts) {
+        err = "window: swaps need a fresh standalone cache with file-backed misses";
         return false;
     }
     adaptive_ = &cache;
@@ -267,24 +267,29 @@ bool SegmentWindow::queue_swaps(int limit, std::string& err) {
                 adaptive_->sync_queued(err);
                 return false;
             }
-            const auto* blob = dispatch_.src->blob_stable(swap.layer, swap.in_e);
+            const auto* blob = seg_->experts()->blob_stable(swap.layer, swap.in_e);
             if (!adaptive_->fill_slot_queued(swap.slot, blob, err, bytes)) {
                 adaptive_->sync_queued(err);
                 return false;
             }
-            dispatch_.src->note_async_read(blob, nullptr);
+            seg_->experts()->note_async_read(blob, nullptr);
         }
         return true;
     }, err);
 }
 
-bool SegmentWindow::resolve_swaps(bool publish, std::string& err) {
+bool SegmentWindow::resolve_swaps(bool publish, std::string& err, uint64_t* wait_ns) {
     return cursor_.finish_update([&] {
-        if (!pending_.empty() && !adaptive_->sync_queued(err)) return false;
+        if (!pending_.empty()) {
+            using Clock = std::chrono::steady_clock;
+            const auto start = wait_ns ? Clock::now() : Clock::time_point{};
+            if (!adaptive_->sync_queued(err)) return false;
+            if (wait_ns) *wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+        }
         for (const auto& swap : pending_) {
             if (!publish) {
                 const auto bytes = kernels::cpu::expert_layout().blob_bytes(swap.layer);
-                const auto* blob = dispatch_.src->blob(swap.layer, swap.out_e);
+                const auto* blob = seg_->experts()->blob(swap.layer, swap.out_e);
                 if (!adaptive_->fill_slot_blocking(swap.slot, blob, err, bytes)) return false;
                 continue;
             }

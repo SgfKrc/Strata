@@ -61,7 +61,7 @@ void usage() {
                          "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N] "
                          "[--check [--expert-slots N --expert-profile PATH | "
                          "--super N [--tail-super N] [--expert-prefetch | [--allow-fallback] [--fail-tail-pin tables|rows]]] "
-                         "| --windows [--expert-slots N --expert-profile PATH [[--expert-ram-mib N] [--expert-loan] | --expert-swaps N | --expert-parity | --expert-pcie]] "
+                         "| --windows [--expert-slots N --expert-profile PATH [[--expert-ram-mib N] [--expert-loan] | [--expert-pcie [--time-experts]] [--expert-swaps N] | --expert-parity]] "
                          "| --loopback PORT --session HEX32 [--recover SCENARIO | "
                          "--super N [--tail-super N] [--frame-bytes N] [--fragment-fault duplicate|missing|cancel|retry "
                          "| --recover clean|reconnect|cancel-first|cancel] | "
@@ -88,6 +88,7 @@ Options parse(int argc, char** argv) {
         if (key == "--expert-loan") { o.host.loan = true; continue; }
         if (key == "--expert-parity") { o.host.parity = true; continue; }
         if (key == "--expert-pcie") { o.host.pcie = true; continue; }
+        if (key == "--time-experts") { o.host.time_experts = true; continue; }
         if (key == "--serve") { o.serve = true; continue; }
         if (key == "--measure-prefill") { o.service.measure_prefill = true; continue; }
         if (key == "--time-service") { o.service.time_service = true; continue; }
@@ -189,8 +190,10 @@ Options parse(int argc, char** argv) {
     if (o.host.parity && (!o.windows || !o.slots || o.host.loan || o.host.budget || o.host.swaps ||
                           (n < 0 ? o.ids.size() != 1 : n != 1)))
         throw std::invalid_argument("expert parity requires one input and static cached --windows");
-    if (o.host.pcie && (!o.windows || !o.slots || o.host.loan || o.host.budget || o.host.swaps || o.host.parity))
-        throw std::invalid_argument("expert PCIe comparison requires static cached --windows alone");
+    if (o.host.pcie && (!o.windows || !o.slots || o.host.loan || o.host.budget || o.host.parity))
+        throw std::invalid_argument("expert PCIe comparison requires cached --windows without RAM, loan or parity");
+    if (o.host.time_experts && (!o.host.pcie || std::getenv("STRATA_ROUTE_DUMP")))
+        throw std::invalid_argument("--time-experts requires --expert-pcie without STRATA_ROUTE_DUMP");
     if (o.slots || !profile.empty()) {
         const auto& geometry = core::kCompiledGeometry;
         if ((!o.check && !o.windows) || o.layer.head_cap || profile.empty() || !o.slots ||

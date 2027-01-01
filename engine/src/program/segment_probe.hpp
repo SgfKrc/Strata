@@ -23,6 +23,7 @@ struct HostPlan {
     int swaps = 0;
     bool parity = false;
     bool pcie = false;
+    bool time_experts = false;
 };
 
 struct CacheStats {
