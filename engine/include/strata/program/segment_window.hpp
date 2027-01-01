@@ -27,6 +27,7 @@ public:
     };
     bool enable_expert_dma(std::string& err);
     const DmaStats* expert_dma() const;
+    bool check_dispatch(int64_t windows, std::string& err) const;
     using Swap = core::async_promo::PromoSwap;
     bool enable_swaps(core::ExpertCache& cache, std::string& err);
     bool queue_swaps(int limit, std::string& err);

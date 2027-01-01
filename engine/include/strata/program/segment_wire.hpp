@@ -32,6 +32,9 @@ struct Plan {
     static constexpr uint32_t cap = 16u << 20;
     static constexpr uint32_t width = kernels::kVerifyNarrowT;
     uint32_t super = 0, frame = cap, service_cap = 0;
+    bool expert_pcie = false;
+    uint32_t expert_slots = 0;
+    uint64_t placement = 0;
     uint32_t service_size(uint32_t rows) const {
         return service_cap && rows >= chunk ? uint32_t(prefill::lm_even_size(rows, chunk, service_cap)) : 0;
     }
@@ -44,8 +47,9 @@ struct Plan {
     uint32_t window_width() const { return prefill_only() ? 0u : service ? 1u : width; }
     bool fragmented() const { return residual && std::min(super, prefill) > frame / residual; }
     uint32_t split_position() const { return fragmented() && prefill > super && prefill - super > frame / residual ? super : 0; }
-    uint32_t hello_bytes() const { return super || service_cap ? 52 : 48; }
+    uint32_t hello_bytes() const { return expert_pcie ? 60 : super || service_cap ? 52 : 48; }
     uint32_t capability() const {
+        if (expert_pcie) return 9u + uint32_t(defer_checks);
         if (service) return (service_cap ? 7u : 3u) + uint32_t(defer_checks);
         return (super ? 5u : 1u) + uint32_t(recovery);
     }
@@ -102,6 +106,12 @@ inline Bytes hello(const Plan& p) {
     put(b, 8, p.cut); put(b, 12, p.context); put(b, 16, p.chunk); put(b, 20, p.prefill);
     put(b, 24, p.vocab); put(b, 28, p.residual); put(b, 32, p.native);
     require(!p.defer_checks || (p.service && p.recovery), "deferred checks require service recovery");
+    if (p.expert_pcie) {
+        require(p.service && p.recovery && !p.super && !p.service_cap && (p.expert_slots || !p.placement),
+                "invalid GPU expert service plan");
+        put(b, 48, p.expert_slots);
+        put(b, 52, p.placement);
+    } else require(!p.expert_slots && !p.placement, "unexpected expert placement");
     if (p.super || p.service_cap) {
         if (p.service_cap) {
             require(p.service && p.recovery && p.chunk && p.service_cap <= p.context && !(p.service_cap % p.chunk) &&

@@ -13,6 +13,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <numeric>
 
 namespace strata::program {
 namespace {
@@ -218,6 +219,29 @@ bool SegmentWindow::enable_expert_dma(std::string& err) {
 }
 
 const SegmentWindow::DmaStats* SegmentWindow::expert_dma() const { return dma_ ? &dma_->stats : nullptr; }
+
+bool SegmentWindow::check_dispatch(int64_t windows, std::string& err) const {
+    if (!seg_ || !idle() || windows < 0) {
+        err = "window: dispatch check requires a completed run";
+        return false;
+    }
+    const auto& counts = dispatch_;
+    const auto layers = seg_->layer_end() - seg_->layer_begin();
+    if (counts.experts != windows * layers * seg_->geometry().n_expert_used ||
+        counts.cache_hits + counts.pcie_experts + counts.multi_entries != counts.experts ||
+        counts.multi_entries != counts.cache_refused || counts.multi_entries != counts.multi_misses ||
+        counts.offload_entries != counts.pcie_experts || counts.tail_skipped || counts.fetch_admit || counts.fetch_admitted ||
+        (!counts.cache_base && counts.cache_hits) || (dma_ ? (counts.pcie_num != 256 || counts.multi_entries) :
+        (counts.pcie_num || counts.pcie_experts))) {
+        err = "inconsistent window dispatch";
+        return false;
+    }
+    if (dma_ && std::accumulate(dma_->stats.uploads.begin(), dma_->stats.uploads.end(), int64_t{0}) != counts.pcie_experts) {
+        err = "window: DMA groups disagree with dispatch";
+        return false;
+    }
+    return true;
+}
 
 bool SegmentWindow::enable_swaps(core::ExpertCache& cache, std::string& err) {
 #if defined(STRATA_HAVE_Q4S)

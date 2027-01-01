@@ -61,11 +61,14 @@ void usage() {
                          "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N] "
                          "[--check [--expert-slots N --expert-profile PATH | "
                          "--super N [--tail-super N] [--expert-prefetch | [--allow-fallback] [--fail-tail-pin tables|rows]]] "
-                         "| --windows [--expert-slots N --expert-profile PATH [[--expert-ram-mib N] [--expert-loan] | --expert-pcie (--trace-experts | --expert-ram-mib N) | [--expert-pcie [--time-experts]] [--expert-swaps N [--calibrated-profile PATH]] | --expert-parity]] "
+                         "| --windows [--expert-slots N --expert-profile PATH [[--expert-ram-mib N] [--expert-loan] "
+                         "| --expert-pcie (--trace-experts | --repeat-experts | --expert-ram-mib N [--time-experts [--pin-experts]]) "
+                         "| [--expert-pcie [--time-experts]] [--expert-swaps N [--calibrated-profile PATH]] | --expert-parity]] "
                          "| --loopback PORT --session HEX32 [--recover SCENARIO | "
                          "--super N [--tail-super N] [--frame-bytes N] [--fragment-fault duplicate|missing|cancel|retry "
                          "| --recover clean|reconnect|cancel-first|cancel] | "
-                         "--serve [--super N [--tail-super N] [--frame-bytes N]] [--eos-ids IDS] "
+                         "--serve [--super N [--tail-super N] [--frame-bytes N] | "
+                         "--expert-pcie [--expert-slots N --expert-profile PATH]] [--eos-ids IDS] "
                          "[--measure-prefill] [--time-service] [--defer-state-checks] [--fast-snapshot-crc] "
                          "[--reuse-checkpoint] [--snapshot-views] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
@@ -90,6 +93,8 @@ Options parse(int argc, char** argv) {
         if (key == "--expert-pcie") { o.host.pcie = true; continue; }
         if (key == "--time-experts") { o.host.time_experts = true; continue; }
         if (key == "--trace-experts") { o.host.trace_experts = true; continue; }
+        if (key == "--repeat-experts") { o.host.repeat_experts = true; continue; }
+        if (key == "--pin-experts") { o.host.pin_experts = true; continue; }
         if (key == "--serve") { o.serve = true; continue; }
         if (key == "--measure-prefill") { o.service.measure_prefill = true; continue; }
         if (key == "--time-service") { o.service.time_service = true; continue; }
@@ -194,21 +199,27 @@ Options parse(int argc, char** argv) {
     if (o.host.parity && (!o.windows || !o.slots || o.host.loan || o.host.budget || o.host.swaps ||
                           (n < 0 ? o.ids.size() != 1 : n != 1)))
         throw std::invalid_argument("expert parity requires one input and static cached --windows");
-    if (o.host.pcie && (!o.windows || !o.slots || o.host.loan || o.host.parity || (o.host.budget && o.host.single_path())))
-        throw std::invalid_argument("expert PCIe needs cached --windows without loan or parity; RAM needs strict replay");
     const auto* dump = std::getenv("STRATA_ROUTE_DUMP");
+    const bool gpu_service = o.serve && o.host.pcie;
+    if (gpu_service && (network || dump || o.host.time_experts || o.host.trace_experts || o.host.repeat_experts))
+        throw std::invalid_argument("GPU expert service requires ordinary chunks without window diagnostics");
+    if (o.host.pcie && !gpu_service && (!o.windows || !o.slots || o.host.loan || o.host.parity))
+        throw std::invalid_argument("expert PCIe needs ordinary --serve or cached --windows without loan or parity");
     if (o.host.time_experts && (!o.host.pcie || dump))
         throw std::invalid_argument("--time-experts requires --expert-pcie without STRATA_ROUTE_DUMP");
-    if (o.host.trace_experts && (!o.host.pcie || o.host.swaps || o.host.time_experts || !dump || !*dump ||
-                                 n == 1 || (n < 0 && o.ids.size() == 1)))
-        throw std::invalid_argument("--trace-experts requires static --expert-pcie, prefill and STRATA_ROUTE_DUMP without timing");
+    if (o.host.pin_experts && (!o.host.time_experts || !o.host.budget))
+        throw std::invalid_argument("--pin-experts requires --time-experts with --expert-ram-mib");
+    if ((o.host.trace_experts || o.host.repeat_experts) &&
+        (!o.host.pcie || o.host.swaps || o.host.budget || o.host.time_experts || (o.host.trace_experts && o.host.repeat_experts) ||
+         !dump || !*dump || n == 1 || (n < 0 && o.ids.size() == 1)))
+        throw std::invalid_argument("choose one trace or repeat with static file-backed --expert-pcie, prefill and STRATA_ROUTE_DUMP");
     if (!calibrated.empty() && (!o.host.pcie || !o.host.swaps || o.host.time_experts))
         throw std::invalid_argument("--calibrated-profile requires strict --expert-pcie with --expert-swaps");
     if (o.slots || !profile.empty()) {
         const auto& geometry = core::kCompiledGeometry;
-        if ((!o.check && !o.windows) || o.layer.head_cap || profile.empty() || !o.slots ||
+        if ((!o.check && !o.windows && !gpu_service) || o.layer.head_cap || profile.empty() || !o.slots ||
             o.slots > std::min(o.cut, geometry.n_layers - o.cut) * geometry.n_expert)
-            throw std::invalid_argument("static cache requires ordinary --check or --windows, a profile and slots that fit both ranges");
+            throw std::invalid_argument("static cache requires ordinary --check, --windows or GPU service, a profile and slots that fit both ranges");
         auto select = [&](const std::string& path, Ranking& selected) {
             int64_t requested;
             Ranking ranked;
@@ -629,10 +640,10 @@ void fixed_settings(const parity::LayerCheck& layer, bool cache_windows) {
 
 int main(int argc, char** argv) try {
     auto o = parse(argc, argv);
-    fixed_settings(o.layer, o.windows && o.slots);
+    fixed_settings(o.layer, (o.windows && o.slots) || o.host.pcie);
     if (o.port >= 0 && (o.serve || !o.layer.head_cap || !o.scenario.empty())) {
         parity::loopback(o.base, o.cut, o.ids, o.chunk, o.session, (uint16_t) o.port, o.scenario, o.service,
-                         o.layer.head_cap ? &o.layer : nullptr, o.fragments.frame);
+                         o.layer.head_cap ? &o.layer : nullptr, o.fragments.frame, o.host.pcie ? &o.ranked : nullptr);
         return 0;
     }
     if (o.windows) {

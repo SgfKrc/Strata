@@ -454,6 +454,46 @@ static void check_service() {
     put(start.data, 20, 5u);
     admit(plan, start, crc32c(start.data));
     expect(plan.prefill == 5, "admit new prompt length");
+    auto demand = plan;
+    demand.expert_pcie = true;
+    auto cached = demand;
+    cached.expert_slots = 128;
+    cached.placement = 0x123456789abcdef0ull;
+    for (auto kind : {Op::Hello, Op::Ready, Op::Status}) {
+        auto request = start;
+        request.label.op = kind;
+        request.data = hello(cached);
+        expect(shape(cached, request.label).bytes == 60 && get<uint32_t>(request.data, 44) == 9 &&
+               get<uint32_t>(request.data, 48) == 128 && get<uint64_t>(request.data, 52) == cached.placement,
+               "GPU expert handshake layout");
+        const auto crc = crc32c(request.data);
+        validate(cached, request, crc);
+        rejects([&] { validate(plan, request, crc); }, "no implicit GPU placement");
+        rejects([&] { validate(demand, request, crc); }, "no implicit static slots");
+        auto other = cached;
+        other.placement ^= 1;
+        rejects([&] { validate(other, request, crc); }, "different ranking");
+        other = cached;
+        ++other.expert_slots;
+        rejects([&] { validate(other, request, crc); }, "different slot count");
+        other = cached;
+        other.defer_checks = true;
+        rejects([&] { validate(other, request, crc); }, "different GPU recovery policy");
+    }
+    auto gpu_offer = start;
+    gpu_offer.data = hello(demand);
+    put(gpu_offer.data, 20, 0u);
+    rejects([&] { admit(cached, gpu_offer, crc32c(gpu_offer.data)); }, "no change of placement on new epoch");
+    expect(cached.prefill == 5, "preserve prompt on failed admission");
+    admit(demand, gpu_offer, crc32c(gpu_offer.data));
+    expect(demand.prefill == 0, "GPU service accepts a single-token prompt");
+    demand.placement = 1;
+    rejects([&] { hello(demand); }, "no ranking without slots");
+    cached.service_cap = 4;
+    rejects([&] { hello(cached); }, "no GPU expert layer-major service");
+    cached.service_cap = 0;
+    cached.service = false;
+    rejects([&] { hello(cached); }, "no GPU expert multi-row recovery");
     auto deferred = plan;
     deferred.defer_checks = true;
     rejects([&] { admit(deferred, start, crc32c(start.data)); }, "reject eager peer");

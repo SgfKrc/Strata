@@ -25,6 +25,8 @@ struct HostPlan {
     bool pcie = false;
     bool time_experts = false;
     bool trace_experts = false;
+    bool repeat_experts = false;
+    bool pin_experts = false;
     Ranking calibrated;
 
     bool single_path() const { return time_experts || trace_experts; }
@@ -115,6 +117,6 @@ void check_windows(const SegmentOptions& base, int64_t cut, const std::vector<in
                    const Ranking& ranked, int64_t slots, const HostPlan& host);
 void loopback(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt, int64_t chunk,
               const std::string& session, uint16_t port, const std::string& scenario, const service::Options& options,
-              LayerCheck* layer, uint32_t frame);
+              LayerCheck* layer, uint32_t frame, const Ranking* gpu_experts);
 
 }  // namespace strata::program::parity

@@ -12,7 +12,6 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
-#include <numeric>
 #include <optional>
 #include <stdexcept>
 
@@ -260,8 +259,8 @@ struct DecodeSide {
     }
 
     bool finish(Stage& stage, int64_t count, std::string& err) {
+        if (!stage.window.check_dispatch(count, err)) return false;
         const auto& dispatch = stage.window.dispatch();
-        const auto layers = stage.seg.layer_end() - stage.seg.layer_begin();
         const auto* measured = stage.window.expert_dma();
         cache_hits = dispatch.cache_hits;
         gpu = cache_hits + dispatch.pcie_experts;
@@ -271,16 +270,10 @@ struct DecodeSide {
         fetch_admitted = dispatch.fetch_admitted;
         pcie_num = dispatch.pcie_num;
         after_decode = stage.seg.expert_storage();
-        if (dispatch.experts != count * layers * stage.seg.geometry().n_expert_used || gpu + cpu != dispatch.experts ||
-            cpu != dispatch.cache_refused || cpu != dispatch.multi_misses || dispatch.offload_entries != dispatch.pcie_experts ||
-            dispatch.tail_skipped || fetch_admit || fetch_admitted || (!stage.cache() && dispatch.cache_hits) ||
-            (measured ? (pcie_num != 256 || cpu) : (pcie_num || dispatch.pcie_experts)))
-            return fail(err, "inconsistent window dispatch");
         if (measured) {
             transfers = *measured;
             const auto file_bytes = after_decode.file_bytes - before_decode.file_bytes;
-            if (std::accumulate(transfers.uploads.begin(), transfers.uploads.end(), int64_t{0}) != dispatch.pcie_experts ||
-                after_decode.file_bytes < before_decode.file_bytes ||
+            if (after_decode.file_bytes < before_decode.file_bytes ||
                 (before_decode.resident_bytes ? (swaps.file_bytes || file_bytes > transfers.bytes)
                                               : file_bytes != transfers.bytes + swaps.file_bytes))
                 return fail(err, "expert DMA and source bytes disagree");
@@ -321,13 +314,14 @@ struct DecodeSide {
                 if (!host->plan.single_path()) counts("uploads", prompt.uploads);
                 counts("decode_uploads", transfers.uploads);
             }
+            if (!host->plan.single_path() || !host->plan.budget)
+                std::printf(",\"dma_bytes\":%llu", (unsigned long long) dma_bytes);
             std::printf(",\"ram_bytes\":%llu,\"pinned_bytes\":%llu,\"locked_bytes\":%llu,\"prepare_ns\":%llu,"
-                        "\"dma\":%lld,\"dma_bytes\":%llu,\"staging_ms\":%.6f,"
+                        "\"dma\":%lld,\"staging_ms\":%.6f,"
                         "\"prompt_ram\":%lld,\"prompt_file_bytes\":%llu,\"decode_ram\":%lld,\"decode_file_bytes\":%llu",
                         (unsigned long long) before.resident_bytes, (unsigned long long) before.pinned_bytes,
                         (unsigned long long) before.locked_bytes, (unsigned long long) prepare_ns,
-                        (long long) dma, (unsigned long long) dma_bytes,
-                        prompt.staging_ms, (long long) (after_prompt.ram_reads - before.ram_reads),
+                        (long long) dma, prompt.staging_ms, (long long) (after_prompt.ram_reads - before.ram_reads),
                         (unsigned long long) (after_prompt.file_bytes - before.file_bytes),
                         (long long) (after_decode.ram_reads - before_decode.ram_reads),
                         (unsigned long long) (after_decode.file_bytes - before_decode.file_bytes));
@@ -469,7 +463,7 @@ bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& pr
     const bool borrow = loan_trial && decode->replay;
     const int swaps = decode ? decode->swap_limit : 0;
     if (host) {
-        const bool mapped = !host->plan.budget || (!loan_trial && !decode->replay);
+        const bool mapped = !host->plan.budget || (!single && !loan_trial && !decode->replay);
         if (!decode->head.prepare(head, host->plan, decode->pin, mapped, err) ||
             !decode->tail.prepare(tail, host->plan, decode->pin, mapped, err)) return false;
     }
@@ -534,9 +528,13 @@ bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& pr
                 if (measured) {
                     trace.insert(trace.end(), std::make_move_iterator(tail_trace.begin()), std::make_move_iterator(tail_trace.end()));
                     if (!decode->check_prompt(head, tail, trace, std::move(*measured), prompt, err)) return false;
+                    if (decode->head.dma != first.stats().experts_dma || decode->tail.dma != second.stats().experts_dma)
+                        return fail(err, "direct upload count disagrees with registered blobs");
+                } else {
+                    decode->head.dma = first.stats().experts_dma;
+                    decode->tail.dma = second.stats().experts_dma;
+                    if (!decode->pin && (decode->head.dma || decode->tail.dma)) return fail(err, "unexpected direct upload");
                 }
-                if (decode->head.dma != first.stats().experts_dma || decode->tail.dma != second.stats().experts_dma)
-                    return fail(err, "direct upload count disagrees with registered blobs");
                 if (borrow && (!decode->head.loan.restore(head, first, err) ||
                                !decode->tail.loan.restore(tail, second, err))) return false;
             }
@@ -704,7 +702,7 @@ void check_windows(const SegmentOptions& base, int64_t cut, const std::vector<in
         };
         if (host.single_path()) {
             HostReplay trial{host};
-            DecodeRun sample{ranked, slots, nullptr, &trial};
+            DecodeRun sample{ranked, slots, nullptr, &trial, host.pin_experts};
             sample.swap_limit = host.swaps;
             const auto* event = host.trace_experts ? "expert_pcie_routes" : "expert_pcie_timing";
             execute(Path::External, sample, event);
@@ -720,6 +718,7 @@ void check_windows(const SegmentOptions& base, int64_t cut, const std::vector<in
             std::printf("{\"event\":\"%s\",\"ok\":true,\"cut\":%lld,\"n\":%zu,\"chunk\":512,\"width\":1,"
                         "\"swap_limit\":%d,\"interval\":%d,\"fetch_requested\":%d", event, (long long) cut, prompt.size(),
                         host.swaps, host.swaps ? SwapTrial::interval : 0, fetch ? std::atoi(fetch) : 0);
+            if (host.budget) std::printf(",\"budget\":%llu", (unsigned long long) host.budget);
             predictions("greedy", sample.greedy);
             sample.report(host.swaps ? "adaptive" : "control");
             std::puts("}");
@@ -759,14 +758,15 @@ void check_windows(const SegmentOptions& base, int64_t cut, const std::vector<in
         if (host.budget || host.loan || host.pcie) {
             HostReplay trial{host};
             const bool pin = host.loan && host.budget;
-            const bool demand = host.pcie && !host.budget;
+            const bool demand = host.pcie && !host.budget && !host.repeat_experts;
             DecodeRun baseline{ranked, demand ? 0 : slots, nullptr, &trial, pin};
             DecodeRun replay{ranked, slots, &baseline.greedy, &trial, pin};
             DecodeRun pinned{ranked, slots, &baseline.greedy, &trial, true};
             const auto* control = demand ? "demand" : host.loan ? "control" : "mapped";
-            const auto* variant = demand ? "cached" : host.loan ? "loan" : "pageable";
-            const auto* event = demand ? "expert_pcie" : host.loan ? "expert_loan" : host.pcie ? "expert_pcie_ram" : "expert_ram";
-            const bool compare_pin = !host.loan && !demand;
+            const auto* variant = demand ? "cached" : host.loan ? "loan" : host.repeat_experts ? "repeat" : "pageable";
+            const auto* event = demand ? "expert_pcie" : host.loan ? "expert_loan" : host.repeat_experts ? "expert_pcie_repeat" :
+                                host.pcie ? "expert_pcie_ram" : "expert_ram";
+            const bool compare_pin = host.budget && !host.loan;
             execute(Path::External, baseline, control);
             execute(Path::External, replay, variant);
             if (compare_pin) execute(Path::External, pinned, "pinned");

@@ -72,10 +72,75 @@ struct ServiceTiming {
 
 uint64_t route_digest(std::span<const Prefill::LmLayer> trace, int64_t begin, int64_t end, int64_t rows);
 
+struct GpuExperts {
+    StaticExperts experts;
+    CacheStats stats;
+    SegmentWindow::DmaStats previous;
+    int64_t windows = 0, entries = 0, hits = 0;
+    uint64_t before_prompt = 0, before_decode = 0;
+
+    const core::ExpertCache* cache() const { return stats.slots ? &experts.cache : nullptr; }
+
+    void open(Plan& plan, LayerSegment& segment, const Ranking& ranking, std::string& err) {
+        plan.expert_pcie = true;
+        if (!ranking.empty()) {
+            plan.expert_slots = uint32_t(ranking.size() / 2);
+            core::SessionIdentityBuilder placement(0);
+            for (const auto& [layer, expert] : ranking) {
+                placement.i64("layer", layer);
+                placement.i64("expert", expert);
+            }
+            plan.placement = placement.digest();
+            check(experts.fill(segment, ranking, plan.expert_slots, stats, err), err);
+        }
+        before_prompt = segment.expert_storage().file_bytes;
+        previous.uploads.resize(segment.layer_end() - segment.layer_begin());
+    }
+
+    void report(const Plan& plan, LayerSegment& segment, const SegmentWindow& window, unsigned executed,
+                bool first, std::string& err) {
+        windows += executed;
+        check(window.check_dispatch(windows, err), err);
+        const auto& dispatch = window.dispatch();
+        const auto& current = *window.expert_dma();
+        const auto after = segment.expert_storage();
+        require(!after.resident_bytes && !after.ram_reads && before_prompt <= before_decode &&
+                after.file_bytes >= before_decode && after.file_bytes - before_decode == current.bytes - previous.bytes &&
+                (!cache() || cache()->fills() == stats.fills), "unexpected GPU expert traffic");
+        std::printf(",\"experts\":{\"placement\":\"%016llx\",\"slots\":%lld,\"fills\":%lld,\"fill_bytes\":%llu,\"fill_ns\":%llu,"
+                    "\"streamed\":%lld,\"resident\":%lld,\"prompt_file_bytes\":%llu,\"pcie_num\":%d,\"gpu\":%lld,\"cpu\":%lld,"
+                    "\"cache_hits\":%lld,\"bounce_bytes\":%llu,\"gather_ns\":%llu,\"decode_dma_bytes\":%llu,\"decode_file_bytes\":%llu",
+                    (unsigned long long) plan.placement, (long long) stats.slots, (long long) stats.fills,
+                    (unsigned long long) stats.fill_bytes, (unsigned long long) stats.fill_ns,
+                    (long long) stats.misses, (long long) stats.hits, (unsigned long long) (before_decode - before_prompt),
+                    dispatch.pcie_num, (long long) (dispatch.experts - entries),
+                    (long long) dispatch.multi_entries, (long long) (dispatch.cache_hits - hits),
+                    (unsigned long long) current.pinned, (unsigned long long) (current.gather_ns - previous.gather_ns),
+                    (unsigned long long) (current.bytes - previous.bytes), (unsigned long long) (after.file_bytes - before_decode));
+        if (first) {
+            std::printf(",\"initial_experts\":[");
+            for (size_t slot = 0; slot < experts.selected.size(); ++slot) {
+                const auto [layer, expert] = experts.selected[slot];
+                std::printf("%s[%d,%d]", slot ? "," : "", layer, expert);
+            }
+            std::printf("]");
+        }
+        std::printf(",\"decode_uploads\":[");
+        for (size_t index = 0; index < current.uploads.size(); ++index)
+            std::printf("%s%lld", index ? "," : "", (long long) (current.uploads[index] - previous.uploads[index]));
+        std::printf("]}");
+        previous = current;
+        entries = dispatch.experts;
+        hits = dispatch.cache_hits;
+        before_prompt = after.file_bytes;
+    }
+};
+
 struct Stage {
     std::string err;
     LayerSegment segment;
     kernels::cpu::ExpertPool pool{4, false};
+    std::optional<GpuExperts> gpu;
     SegmentWindow window;
     std::unique_ptr<Prefill> prompt;
     History history;
@@ -198,8 +263,9 @@ struct Stage {
         prompt->set_stage(segment.layer_begin(), segment.layer_end(), nullptr);
         if (handoff) prompt->set_external_handoff(std::move(handoff));
         if (rows) observe_rows(p, *rows);
-        check(prompt->init(segment.weights(), segment.geometry(), segment.session(), segment.experts(), nullptr,
-                           nullptr, p.chunk, segment.stream(), err), err);
+        const auto* cache = gpu ? gpu->cache() : nullptr;
+        check(prompt->init(segment.weights(), segment.geometry(), segment.session(), segment.experts(), cache,
+                           cache ? gpu->experts.residency.data() : nullptr, p.chunk, segment.stream(), err), err);
         auto collect = [this](Prefill::LmLayer&& record) { trace.push_back(std::move(record)); };
         if (p.super) {
             require(layer && (p.service || layer->size == p.super), "missing layer plan");
@@ -238,7 +304,8 @@ struct Stage {
         const auto& stats = prompt->stats();
         ++chunks;
         require(stats.chunk_major_rows == (int64_t) history.size() && stats.chunks == chunks &&
-                !stats.experts_cpu && !stats.experts_resident, "unexpected prefill path");
+                !stats.experts_cpu && (p.expert_slots || !stats.experts_resident) &&
+                (!gpu || !stats.experts_dma), "unexpected prefill path");
         return {};
     }
     Bytes head_block(const Plan& plan, const Frame& request, Bytes& hidden) {
@@ -256,7 +323,9 @@ struct Stage {
         const auto executed = int64_t(history.size());
         const auto begin = segment.layer_begin(), end = segment.layer_end();
         uploads = prompt->stats().experts_streamed;
-        check(layer->check(trace, begin && !plan.service, executed, uploads, err, begin, end), err);
+        const std::span<const int32_t> residency = gpu ? std::span(gpu->experts.residency) : std::span<const int32_t>{};
+        check(layer->check(trace, begin && !plan.service, executed, uploads, err, begin, end,
+                           residency, prompt->stats().experts_resident), err);
         if (plan.super) prompt->release_external_lm();
         if (!plan.recovery) return;
         require(executed == plan.prefill && bool(reference) == (begin && !plan.service), "incomplete prompt");
@@ -283,10 +352,16 @@ struct Stage {
         head_state.u64("prompt-routes", head_routes);
     }
     void begin_windows() {
+        if (gpu) {
+            gpu->stats.misses = prompt ? prompt->stats().experts_streamed : 0;
+            gpu->stats.hits = prompt ? prompt->stats().experts_resident : 0;
+            gpu->before_decode = segment.expert_storage().file_bytes;
+        }
         prompt.reset();
         if (initialized) check(window.resume(history.size(), err), err);
         else {
-            check(window.init(segment, pool, history.size(), err), err);
+            check(window.init(segment, pool, history.size(), err, nullptr, gpu ? gpu->cache() : nullptr), err);
+            if (gpu) check(window.enable_expert_dma(err), err);
             initialized = true;
         }
     }
@@ -321,7 +396,7 @@ struct Stage {
         if (segment.layer_begin()) std::printf(",\"tail_routes\":\"%016llx\"", (unsigned long long) tail_routes);
     }
     void done(const Plan& plan, const Channel& channel, unsigned replays, const char* finish = nullptr,
-              size_t cursor = 0, const ServiceTiming* timing = nullptr) const {
+              size_t cursor = 0, const ServiceTiming* timing = nullptr) {
         if (finish) std::printf("DONE ");
         std::printf("{\"event\":\"service\",\"role\":\"%s\",\"epoch\":%llu,\"cut\":%u,\"n\":%u,\"chunk\":%u,"
                     "\"chunks\":%u,\"commits\":%u,\"pos\":%zu,\"replays\":%u,\"reconnects\":%u,\"bytes_tx\":%llu,"
@@ -333,6 +408,7 @@ struct Stage {
                     (unsigned long long) plan.model, (unsigned long long) prefix(history),
                     (unsigned long long) state_checks, (unsigned long long) state_check_ns);
         if (plan.service_cap || measure_prefill) layer_report(plan, channel);
+        if (gpu) gpu->report(plan, segment, window, commits + cancels, channel.epoch == 1, err);
         if (timing) timing->report();
         if (finish) std::printf(",\"finish\":\"%s\",\"cursor\":%zu,\"client_ack_ns\":%llu",
                                 finish, cursor, (unsigned long long) client_ack_ns);
@@ -1049,7 +1125,7 @@ void layer_loopback(const SegmentOptions& base, int64_t cut, const History& prom
 
 void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, int64_t chunk,
               const std::string& hex, uint16_t port, const std::string& scenario, const service::Options& options,
-              LayerCheck* layer, uint32_t frame) {
+              LayerCheck* layer, uint32_t frame, const Ranking* gpu_experts) {
     require(scenario.empty() || (layer && scenario == "clean") || scenario == "bad-checkpoint" ||
             scenario == "reconnect" || scenario == "limit" ||
             scenario == "eos-first" || scenario == "eos-window" || scenario == "cancel-first" || scenario == "cancel",
@@ -1086,8 +1162,13 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
         stage.snapshot_views = options.snapshot_views;
     }
     p.model = stage.open(base, cut, !port);
+    if (gpu_experts) stage.gpu.emplace().open(p, stage.segment, *gpu_experts, stage.err);
     if (serving) serve(stage, p, ch, session, options, !port);
     else if (port) coordinator(stage, p, ch, session, prompt, rows, ref);
     else worker(stage, p, ch);
+    if (stage.measure_prefill && stage.gpu && stage.gpu->cache() && stage.initialized) {
+        auto& experts = stage.gpu->experts;
+        check(stage.window.check_residency(experts.residency, stage.err) && experts.verify(stage.segment, stage.err), stage.err);
+    }
 }
 }  // namespace strata::program::parity
