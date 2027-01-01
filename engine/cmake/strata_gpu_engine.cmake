@@ -630,7 +630,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(segment_open_probe PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(segment_open_probe PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
   add_executable(segment_prefill_probe src/program/segment_prefill.cpp src/program/segment_windows.cpp
-    src/program/segment_loopback.cpp)
+    src/program/segment_loopback.cpp src/program/segment_service_exec.cpp)
   if(WIN32)
     target_link_libraries(segment_prefill_probe PRIVATE ws2_32)
   endif()

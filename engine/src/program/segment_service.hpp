@@ -10,17 +10,19 @@
 
 namespace strata::program::service {
 
-enum class Fault { None, Retry, Closed };
-
+// Session, layout and snapshot parameters of the fixed GPU service.  Probe-only fault injection
+// (retry/closed) and recovery scenarios stay in segment_probe.hpp / segment_loopback.cpp.
 struct Options {
     std::vector<int64_t> eos;
     bool defer_checks = false;
     bool fast_snapshot_crc = false;
     bool reuse_checkpoint = false;
     bool snapshot_views = false;
+    // Observation-only sampling: it validates nothing and only collects layer_flow/prefill_bytes
+    // from the passive observer. Layer-flow verification belongs to --super / explicit checks.
+    // Window timing (service_ns/close_ns/window_ns) is controlled by time_service only.
     bool measure_prefill = false;
     bool time_service = false;
-    Fault fault = Fault::None;
 };
 
 template<class T> T number(std::string_view text) {

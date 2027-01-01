@@ -1,0 +1,209 @@
+// Fault-free fixed-GPU service execution: window state, protocol loops and service timing.
+// Probe-only fault injection, recovery scenarios and JSON formatting stay in segment_loopback.cpp.
+#pragma once
+
+#include "segment_probe.hpp"
+#include "segment_crc.hpp"
+#include "segment_service.hpp"
+#include "segment_tcp.hpp"
+#include "strata/artifact/gguf_split.hpp"
+#include "strata/core/expert_source.hpp"
+#include "strata/prefill/prefill_diag.hpp"
+#include "strata/prefill/prefill.hpp"
+#include "strata/program/segment_window.hpp"
+
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace strata::program::parity {
+
+using namespace wire;
+using Tokens = std::vector<int32_t>;
+using History = std::vector<int64_t>;
+using prefill::Prefill;
+using prefill::PrefillDiag;
+
+inline uint64_t prefix(std::span<const int64_t> history) {
+    return core::session_hash64(history.data(), history.size_bytes(), 0);
+}
+
+inline void check(bool ok, const std::string& err) {
+    if (!ok) throw std::runtime_error(err);
+}
+
+inline auto checkpoint_fields(const core::ConversationCheckpoint& saved) {
+    return std::array{&saved.gdn, &saved.ple, &saved.tails, &saved.dead, &saved.block_pos};
+}
+
+inline auto checkpoint_storage(const core::ConversationCheckpoint& saved) {
+    const auto fields = checkpoint_fields(saved);
+    std::array<uintptr_t, fields.size()> addresses{};
+    std::transform(fields.begin(), fields.end(), addresses.begin(),
+                   [](const auto* field) { return reinterpret_cast<uintptr_t>(field->data()); });
+    return addresses;
+}
+
+inline uint32_t checksum(const core::ConversationCheckpoint& saved, decltype(&crc32c) update = crc32c,
+                         uint64_t* bytes = nullptr) {
+    uint32_t crc = 0;
+    for (const auto* field : checkpoint_fields(saved)) {
+        crc = update(*field, crc);
+        if (bytes) *bytes += field->size();
+    }
+    return crc;
+}
+
+struct SnapshotStats {
+    unsigned count = 0, reuses = 0;
+    uint64_t copy_bytes = 0, view_bytes = 0;
+    uint64_t total_ns = 0, read_ns = 0, copy_ns = 0, hash_ns = 0, crc_ns = 0, crc_bytes = 0;
+    core::SessionIdentityBuilder trace{0};
+};
+
+// Scalar prefill timing is reported for --measure-prefill as archived; window timing is
+// accumulated only for --time-service.
+struct ServiceTiming {
+    uint64_t prefill_ns = 0, close_ns = 0, service_ns = 0;
+    std::vector<uint64_t> window_ns;
+};
+
+struct GpuExpertView {
+    uint64_t placement = 0;
+    int64_t slots = 0, fills = 0;
+    uint64_t fill_bytes = 0, fill_ns = 0;
+    int64_t streamed = 0, resident = 0;
+    uint64_t prompt_file_bytes = 0;
+    int pcie_num = 0;
+    int64_t gpu = 0, cpu = 0, cache_hits = 0;
+    uint64_t bounce_bytes = 0, gather_ns = 0, decode_dma_bytes = 0, decode_file_bytes = 0;
+    std::vector<int64_t> decode_uploads;
+};
+
+struct GpuExperts {
+    StaticExperts experts;
+    CacheStats stats;
+    SegmentWindow::DmaStats previous;
+    int64_t windows = 0, entries = 0, hits = 0;
+    uint64_t before_prompt = 0, before_decode = 0;
+    GpuExpertView view;
+
+    const core::ExpertCache* cache() const { return stats.slots ? &experts.cache : nullptr; }
+    bool open(Plan& plan, LayerSegment& segment, const Ranking& ranking, std::string& err);
+    std::string verify(const Plan& plan, LayerSegment& segment, const SegmentWindow& window, unsigned executed);
+    // Read-only JSON formatting lives in the probe translation unit (segment_loopback.cpp).
+    void report(const Plan& plan, const LayerSegment& segment, bool first) const;
+};
+
+struct Stage;
+struct StageHooks {
+    std::function<bool(Stage&, const Plan&, Prefill&, std::string&)> prepare_layer;
+    std::function<bool(Stage&, const Plan&, Result*, std::string&)> finish_layer;
+    std::function<void(Stage&)> on_reset;
+};
+
+struct Stage {
+    std::string err;
+    LayerSegment segment;
+    kernels::cpu::ExpertPool pool{4, false};
+    std::optional<GpuExperts> gpu;
+    SegmentWindow window;
+    PrefillDiag diag;
+    std::unique_ptr<Prefill> prompt;
+    History history;
+    std::vector<prefill::LmLayer> trace;
+    bool measure_prefill = false;
+    uint64_t prefill_bytes = 0;
+    std::vector<std::pair<size_t, uint64_t>> layer_flow;
+    int64_t fit = 0, uploads = 0;
+    uint64_t head_routes = 0, tail_routes = 0, hlen = 0;
+    uint64_t boundary = 0;
+    uint64_t interrupted_pos = 0, interrupted_rows = 0;
+    core::SessionIdentityBuilder head_state{0};
+    core::ConversationCheckpoint saved;
+    uint64_t base_state = 0;
+    uint32_t saved_crc = 0;
+    unsigned commits = 0, chunks = 0, cancels = 0, timeouts = 0;
+    uint64_t state_checks = 0, state_check_ns = 0, client_ack_ns = 0;
+    SnapshotStats snapshot;
+    decltype(&crc32c) snapshot_crc = crc32c;
+    bool reuse_checkpoint = false, snapshot_views = false;
+    bool state_tracking = false;
+    bool capture_checkpoint = false;
+    std::optional<size_t> stop_pos;
+    bool initialized = false;
+    StageHooks hooks;
+
+    void reset();
+    uint64_t digest(bool before_window = false);
+    void verify(const Tokens& ids, std::span<const float> input, std::span<int32_t> predictions);
+    void cancel();
+    uint64_t open(SegmentOptions opts, int64_t cut, bool head);
+    void observe_rows(const Plan& plan, Result& rows, int64_t base = 0);
+    void init_prompt(const Plan& p, Prefill::ExternalHandoff handoff, Result* rows = nullptr);
+    void observe_boundary(std::span<const float> rows);
+    std::span<const float> chunk(const Plan& p, std::span<const int64_t> ids, std::span<const float> input = {});
+    Bytes head_block(const Plan& plan, const Frame& request, Bytes& hidden);
+    void finish_layer(const Plan& plan, Result* reference = nullptr);
+    void begin_windows();
+    void commit(const Tokens& ids, uint32_t keep, Result* got = nullptr);
+};
+
+struct Peer {
+    Stage& tail;
+    const Plan& plan;
+    Channel& channel;
+    Session session;
+    Progress progress{};
+    Bytes status = progress.status(plan, {}, prefix({}));
+    uint64_t seq = 0;
+    unsigned replays = 0;
+    uint64_t decision = 0;
+    uint32_t keep = 0;
+    std::function<bool(Op op, uint32_t rows)> stall;
+
+    Bytes call(Op op, uint32_t rows, Bytes data, std::span<float> block = {});
+    void barrier(Op op);
+    void start(const History& prompt, Result* expected = nullptr);
+    std::vector<float> verify(const Tokens& ids);
+    void close();
+};
+
+struct HeadDropView {
+    const Plan& plan;
+    const Frame& frame;
+    const Progress& progress;
+    uint64_t commits;
+};
+
+// Probe-side fault injection and recovery scenarios plug in here. Empty callbacks mean no injection.
+struct HeadHooks {
+    std::function<std::string(unsigned reconnects)> drop_state;
+    std::function<std::string(const HeadDropView&)> drop_reply;
+    std::function<std::string(const Plan&, const Frame&)> interrupt_block;
+    std::function<std::string()> closed_error;
+};
+
+struct HeadResult {
+    bool quit = false;
+    unsigned replays = 0;
+};
+
+HeadResult run_head_service(Stage& stage, const Plan& plan, Channel& channel, const HeadHooks& hooks);
+
+using Publish = std::function<bool(int32_t id, uint64_t epoch, size_t index, bool& stop)>;
+
+struct RoundResult {
+    std::string finish = "length";
+    size_t cursor = 0;
+    ServiceTiming timing;
+    bool timed = false;
+    unsigned replays = 0;
+};
+
+void generate(Peer& peer, const service::Request& request, const service::Options& options, const Publish& publish,
+              RoundResult& round);
+
+}  // namespace strata::program::parity

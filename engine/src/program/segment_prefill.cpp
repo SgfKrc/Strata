@@ -46,6 +46,7 @@ struct Options {
     bool windows = false;
     bool serve = false;
     service::Options service;
+    parity::ServiceFault service_fault = parity::ServiceFault::None;
     parity::LayerCheck layer;
     int64_t slots = 0;
     Ranking ranked;
@@ -76,10 +77,7 @@ void usage() {
                          "(PORT 0 listens as head)\n");
 }
 
-Options parse(int argc, char** argv) {
-    Options o;
-    std::string profile, calibrated;
-    int64_t n = -1;
+void parse_arguments(int argc, char** argv, Options& o, std::string& profile, std::string& calibrated, int64_t& n) {
     for (int i = 1; i < argc; ++i) {
         const std::string_view key = argv[i];
         if (key == "--help" || key == "-h") { usage(); std::exit(0); }
@@ -151,8 +149,8 @@ Options parse(int argc, char** argv) {
         else if (key == "--n") n = number<int64_t>(value);
         else if (key == "--dump") o.dump = value;
         else if (key == "--service-fault") {
-            if (std::string_view(value) == "retry") o.service.fault = service::Fault::Retry;
-            else if (std::string_view(value) == "closed") o.service.fault = service::Fault::Closed;
+            if (std::string_view(value) == "retry") o.service_fault = parity::ServiceFault::Retry;
+            else if (std::string_view(value) == "closed") o.service_fault = parity::ServiceFault::Closed;
             else throw std::invalid_argument("unknown service fault");
         } else if (key == "--tokens" || key == "--eos-ids") {
             const auto ids = service::tokens(value, core::kCompiledGeometry.n_vocab);
@@ -160,10 +158,23 @@ Options parse(int argc, char** argv) {
             dest.insert(dest.end(), ids.begin(), ids.end());
         } else throw std::invalid_argument("unknown argument " + std::string(key));
     }
+}
+
+void validate_check(Options& o) {
     const bool network = o.port >= 0 && o.layer.head_cap;
     if (!o.layer.prefetch.empty() && (!o.check || !o.layer.head_cap || o.layer.fallback ||
         o.layer.fault != strata::prefill::PinFault::None || o.slots || network || o.windows))
         throw std::invalid_argument("--expert-prefetch requires --check --super without slots, fallback or faults");
+    if (o.layer.head_cap || o.layer.tail_cap || o.layer.fallback || o.layer.fault != strata::prefill::PinFault::None) {
+        if (!o.layer.tail_cap) o.layer.tail_cap = o.layer.head_cap;
+        for (auto cap : {o.layer.head_cap, o.layer.tail_cap})
+            if ((!o.check && !network) || !cap || o.chunk <= 0 || cap > o.base.max_context || cap % o.chunk)
+                throw std::invalid_argument("layer check needs --check or --loopback, --super and whole chunks within context");
+    }
+}
+
+void validate_serve(Options& o, int64_t n) {
+    const bool network = o.port >= 0 && o.layer.head_cap;
     const bool layer_session = network && !o.scenario.empty();
     if (layer_session && (!o.fragments.fault.empty() || (o.scenario != "clean" && o.scenario != "reconnect" &&
                           o.scenario != "cancel-first" && o.scenario != "cancel")))
@@ -171,29 +182,23 @@ Options parse(int argc, char** argv) {
     if ((o.serve && !o.fragments.fault.empty()) || (!network && (!o.fragments.fault.empty() || o.fragments.frame)) ||
         (network && (o.layer.fallback || o.layer.fault != strata::prefill::PinFault::None)))
         throw std::invalid_argument("fragment options require layer-major loopback without fallback");
-    if (o.layer.head_cap || o.layer.tail_cap || o.layer.fallback || o.layer.fault != strata::prefill::PinFault::None) {
-        if (!o.layer.tail_cap) o.layer.tail_cap = o.layer.head_cap;
-        for (auto cap : {o.layer.head_cap, o.layer.tail_cap})
-            if ((!o.check && !network) || !cap || o.chunk <= 0 || cap > o.base.max_context || cap % o.chunk)
-                throw std::invalid_argument("layer check needs --check or --loopback, --super and whole chunks within context");
-    }
     if (!o.serve && (!o.service.eos.empty() || o.service.defer_checks || o.service.fast_snapshot_crc ||
                      o.service.reuse_checkpoint || o.service.snapshot_views || o.service.measure_prefill ||
-                     o.service.time_service || o.service.fault != service::Fault::None))
+                     o.service.time_service || o.service_fault != parity::ServiceFault::None))
         throw std::invalid_argument("service options require --serve");
     if (o.serve && (o.port < 0 || n >= 0 || !o.ids.empty() || !o.scenario.empty()))
         throw std::invalid_argument("--serve needs --loopback and reads GEN requests instead of probe cases");
-    if ((o.port < 0 && (!o.session.empty() || !o.scenario.empty())) || (o.port >= 0 && (o.session.size() != 32 || !o.cut ||
-        o.check || o.windows || !o.dump.empty() || o.chunk > 512)))
-        throw std::invalid_argument("loopback needs a split, 32 hex session digits and chunk <= 512");
+    const auto* dump = std::getenv("STRATA_ROUTE_DUMP");
+    const bool gpu_service = o.serve && o.host.pcie;
+    if (gpu_service && (network || dump || o.host.time_experts || o.host.trace_experts || o.host.repeat_experts))
+        throw std::invalid_argument("GPU expert service requires ordinary chunks without window diagnostics");
+    if (o.host.pcie && !gpu_service && (!o.windows || !o.slots || o.host.loan || o.host.parity))
+        throw std::invalid_argument("expert PCIe needs ordinary --serve or cached --windows without loan or parity");
+}
+
+void validate_windows(Options& o, int64_t n) {
     if (o.windows && (o.check || !o.cut || !o.dump.empty() || o.chunk != 512))
         throw std::invalid_argument("--windows needs a split and the default chunk, without --dump or --check");
-    if (o.base.pack.empty() || o.base.native_dense_gguf.empty() || o.base.ple_gguf.empty() || (o.check && !o.cut))
-        throw std::invalid_argument("model paths and a valid cut are required (--check needs a split)");
-    std::vector<strata::program::SegmentRange> plan;
-    std::string err;
-    if (o.cut && !strata::program::plan_ranges(core::kCompiledGeometry.n_layers, {o.cut}, plan, err))
-        throw std::invalid_argument(err);
     if ((o.host.budget || o.host.loan) && (!o.windows || !o.slots))
         throw std::invalid_argument("expert RAM and loans require cached --windows");
     if (o.host.swaps && (!o.windows || o.host.swaps > o.slots || o.host.loan || o.host.budget))
@@ -202,11 +207,6 @@ Options parse(int argc, char** argv) {
                           (n < 0 ? o.ids.size() != 1 : n != 1)))
         throw std::invalid_argument("expert parity requires one input and static cached --windows");
     const auto* dump = std::getenv("STRATA_ROUTE_DUMP");
-    const bool gpu_service = o.serve && o.host.pcie;
-    if (gpu_service && (network || dump || o.host.time_experts || o.host.trace_experts || o.host.repeat_experts))
-        throw std::invalid_argument("GPU expert service requires ordinary chunks without window diagnostics");
-    if (o.host.pcie && !gpu_service && (!o.windows || !o.slots || o.host.loan || o.host.parity))
-        throw std::invalid_argument("expert PCIe needs ordinary --serve or cached --windows without loan or parity");
     if (o.host.time_experts && (!o.host.pcie || dump))
         throw std::invalid_argument("--time-experts requires --expert-pcie without STRATA_ROUTE_DUMP");
     if (o.host.pin_experts && (!o.host.time_experts || !o.host.budget))
@@ -215,43 +215,67 @@ Options parse(int argc, char** argv) {
         (!o.host.pcie || o.host.swaps || o.host.budget || o.host.time_experts || (o.host.trace_experts && o.host.repeat_experts) ||
          !dump || !*dump || n == 1 || (n < 0 && o.ids.size() == 1)))
         throw std::invalid_argument("choose one trace or repeat with static file-backed --expert-pcie, prefill and STRATA_ROUTE_DUMP");
+}
+
+void validate_calibrated(Options& o, const std::string& calibrated) {
     if (!calibrated.empty() && (!o.host.pcie || !o.host.swaps || o.host.time_experts))
         throw std::invalid_argument("--calibrated-profile requires strict --expert-pcie with --expert-swaps");
-    if (o.slots || !profile.empty()) {
-        const auto& geometry = core::kCompiledGeometry;
-        if ((!o.check && !o.windows && !gpu_service) || o.layer.head_cap || profile.empty() || !o.slots ||
-            o.slots > std::min(o.cut, geometry.n_layers - o.cut) * geometry.n_expert)
-            throw std::invalid_argument("static cache requires ordinary --check, --windows or GPU service, a profile and slots that fit both ranges");
-        auto select = [&](const std::string& path, Ranking& selected) {
-            int64_t requested;
-            Ranking ranked;
-            if (!core::read_expert_profile(path, geometry.n_layers, geometry.n_expert, ranked, requested, err))
-                throw std::invalid_argument(err);
-            int64_t remaining[] = {o.slots, o.slots};
-            for (const auto& pair : ranked) {
-                auto& left = remaining[pair.first >= o.cut];
-                if (!left) continue;
-                selected.push_back(pair);
-                --left;
-            }
-            if (remaining[0] || remaining[1]) throw std::invalid_argument("not enough ranked experts in segment");
-            if (o.host.budget) o.host.ranked = std::move(ranked);
-        };
-        select(profile, o.ranked);
-        if (!calibrated.empty()) {
-            select(calibrated, o.host.calibrated);
-            if (o.ranked == o.host.calibrated) throw std::invalid_argument("identical initial placement");
-            for (size_t index = 0; index < o.ranked.size(); ++index)
-                if (o.ranked[index].first != o.host.calibrated[index].first)
-                    throw std::invalid_argument("calibrated profile changed slot layer");
+}
+
+void validate_common(Options& o) {
+    if ((o.port < 0 && (!o.session.empty() || !o.scenario.empty())) || (o.port >= 0 && (o.session.size() != 32 || !o.cut ||
+        o.check || o.windows || !o.dump.empty() || o.chunk > 512)))
+        throw std::invalid_argument("loopback needs a split, 32 hex session digits and chunk <= 512");
+    if (o.base.pack.empty() || o.base.native_dense_gguf.empty() || o.base.ple_gguf.empty() || (o.check && !o.cut))
+        throw std::invalid_argument("model paths and a valid cut are required (--check needs a split)");
+    std::vector<strata::program::SegmentRange> plan;
+    std::string err;
+    if (o.cut && !strata::program::plan_ranges(core::kCompiledGeometry.n_layers, {o.cut}, plan, err))
+        throw std::invalid_argument(err);
+}
+
+void select_static_cache(Options& o, const std::string& profile, const std::string& calibrated) {
+    const bool gpu_service = o.serve && o.host.pcie;
+    if (!(o.slots || !profile.empty())) return;
+    std::string err;
+    const auto& geometry = core::kCompiledGeometry;
+    if ((!o.check && !o.windows && !gpu_service) || o.layer.head_cap || profile.empty() || !o.slots ||
+        o.slots > std::min(o.cut, geometry.n_layers - o.cut) * geometry.n_expert)
+        throw std::invalid_argument("static cache requires ordinary --check, --windows or GPU service, a profile and slots that fit both ranges");
+    auto select = [&](const std::string& path, Ranking& selected) {
+        int64_t requested;
+        Ranking ranked;
+        if (!core::read_expert_profile(path, geometry.n_layers, geometry.n_expert, ranked, requested, err))
+            throw std::invalid_argument(err);
+        int64_t remaining[] = {o.slots, o.slots};
+        for (const auto& pair : ranked) {
+            auto& left = remaining[pair.first >= o.cut];
+            if (!left) continue;
+            selected.push_back(pair);
+            --left;
         }
-        o.staged.size = o.chunk;
+        if (remaining[0] || remaining[1]) throw std::invalid_argument("not enough ranked experts in segment");
+        if (o.host.budget) o.host.ranked = std::move(ranked);
+    };
+    select(profile, o.ranked);
+    if (!calibrated.empty()) {
+        select(calibrated, o.host.calibrated);
+        if (o.ranked == o.host.calibrated) throw std::invalid_argument("identical initial placement");
+        for (size_t index = 0; index < o.ranked.size(); ++index)
+            if (o.ranked[index].first != o.host.calibrated[index].first)
+                throw std::invalid_argument("calibrated profile changed slot layer");
     }
+    o.staged.size = o.chunk;
+}
+
+void finalize_options(Options& o, int64_t n) {
+    const bool network = o.port >= 0 && o.layer.head_cap;
+    const bool layer_session = network && !o.scenario.empty();
     if (network && !o.fragments.frame) o.fragments.frame = strata::program::wire::Plan::cap;
     if (o.serve) {
         if (o.chunk < 1) throw std::invalid_argument("empty service chunk");
         if (o.service.eos.empty()) o.service.eos = {248044, 248046};
-        return o;
+        return;
     }
     if (o.ids.empty()) o.ids = {785, 2701, 9030, 525, 504};
     const auto period = (int64_t) o.ids.size();
@@ -270,6 +294,20 @@ Options parse(int argc, char** argv) {
     }
     o.ids.resize((size_t) n);
     for (int64_t i = period; i < n; ++i) o.ids[i] = o.ids[i % period];
+}
+
+Options parse(int argc, char** argv) {
+    Options o;
+    std::string profile, calibrated;
+    int64_t n = -1;
+    parse_arguments(argc, argv, o, profile, calibrated, n);
+    validate_check(o);
+    validate_serve(o, n);
+    validate_windows(o, n);
+    validate_calibrated(o, calibrated);
+    validate_common(o);
+    select_static_cache(o, profile, calibrated);
+    finalize_options(o, n);
     return o;
 }
 
@@ -516,7 +554,8 @@ bool run(Options& o, Path path, Result& out, std::string& err, bool control = fa
                 return fail(e, "unexpected ordinary handoff during the external layer walk");
             });
             if (layer.fault != strata::prefill::PinFault::None) diag_second.set_pin_fault(layer.fault);
-            if (!layer.prepare(first, second, n, o.cut, o.chunk, err)) return false;
+            if (!layer.prepare(first, second, n, o.cut, o.chunk, err) ||
+                (layer.size && !layer.reject(first, second, n, o.cut, o.chunk, err))) return false;
             if (!layer.size) first.set_external_handoff(ordinary);
         }
         if (layer.size) {
@@ -663,7 +702,8 @@ int main(int argc, char** argv) try {
     fixed_settings(o.layer, (o.windows && o.slots) || o.host.pcie);
     if (o.port >= 0 && (o.serve || !o.layer.head_cap || !o.scenario.empty())) {
         parity::loopback(o.base, o.cut, o.ids, o.chunk, o.session, (uint16_t) o.port, o.scenario, o.service,
-                         o.layer.head_cap ? &o.layer : nullptr, o.fragments.frame, o.host.pcie ? &o.ranked : nullptr);
+                         o.service_fault, o.layer.head_cap ? &o.layer : nullptr, o.fragments.frame,
+                         o.host.pcie ? &o.ranked : nullptr);
         return 0;
     }
     if (o.windows) {

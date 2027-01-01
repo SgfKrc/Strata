@@ -47,21 +47,31 @@ struct PrefetchRun {
         const auto& geometry = core::kCompiledGeometry;
         for (size_t index = 0; index < trace.size(); ++index) {
             const auto& record = trace[index];
+            if (index && std::tie(trace[index - 1].pos, trace[index - 1].layer) >= std::tie(record.pos, record.layer))
+                return fail(err, "prefetch trace is not in block order");
             if (record.device_rows != (record.layer < cut)) return fail(err, "prefetch changed residual placement");
             auto& side = record.layer < cut ? head : tail;
             std::set<int32_t> expected;
             if (mode == Mode::All) {
                 for (int32_t expert = 0; expert < geometry.n_expert; ++expert) expected.insert(expert);
             } else if (mode == Mode::Previous && record.pos) {
+                // The previous-block boundary is required for layer-major blocks, not for the first block.
+                if (index < (size_t) geometry.n_layers)
+                    return fail(err, "previous-block prefetch requires a prior block");
                 const auto& prior = trace[index - geometry.n_layers];
+                if (prior.layer != record.layer || prior.pos >= record.pos)
+                    return fail(err, "previous-block prefetch requires the matching layer in the prior block");
                 expected.insert(prior.ids.begin(), prior.ids.end());
             }
-            const auto bytes = record.uploads.front().second;
+            size_t bytes = record.uploads.empty() ? 0 : record.uploads.front().second;
             std::set<int32_t> routed;
             for (const auto& upload : record.uploads) {
+                if (upload.second != bytes) return fail(err, "inconsistent expert upload size");
                 routed.insert(upload.first);
                 side.upload_bytes += upload.second;
             }
+            if (record.uploads.empty() && !routed.empty())
+                return fail(err, "empty uploads with routed experts");
             size_t reads = 0, used = 0;
             for (auto [expert, copied] : record.early_reads) {
                 if (!expected.erase(expert)) return fail(err, "unexpected prefetch candidate");
@@ -71,6 +81,7 @@ struct PrefetchRun {
                 used += consumed;
             }
             if (!expected.empty()) return fail(err, "missing prefetch candidate");
+            // With no uploads in this record, routed is empty and bytes is zero; unused stays zero.
             side.unused_bytes += (reads - used) * bytes;
             side.counts.push_back({record.early_reads.size(), reads, used, record.uploads.size()});
             side.early_wait_ns += record.early_wait_ns;
@@ -110,12 +121,29 @@ struct LayerCheck {
             second.release_external_lm();
             return fallback || fail(err, "layer-major required: " + decline);
         }
+        return first.agree_external_lm(rows, cut, chunk, size, err) && second.agree_external_lm(rows, cut, chunk, size, err);
+    }
+
+    // Negative rejection coverage lives outside walk_ns: the probe calls it once after prepare().
+    // Every call returns an error string instead of relying on exception text, and none may advance the tail.
+    bool reject(Prefill& first, Prefill& second, int64_t rows, int64_t cut, int64_t chunk, std::string& err) {
         std::string ignored;
         if (first.agree_external_lm(rows, cut, chunk, head_fit + chunk, ignored) ||
             first.agree_external_lm(rows + 1, cut, chunk, size, ignored) ||
             second.agree_external_lm(rows, cut + 1, chunk, size, ignored) ||
-            second.agree_external_lm(rows, cut, chunk + 1, size, ignored)) return fail(err, "accepted incompatible layout");
-        return first.agree_external_lm(rows, cut, chunk, size, err) && second.agree_external_lm(rows, cut, chunk, size, err);
+            second.agree_external_lm(rows, cut, chunk + 1, size, ignored))
+            return fail(err, "accepted incompatible layout");
+        const auto count = std::min(size, rows);
+        if (count <= 0) return fail(err, "empty layer-major block");
+        std::vector<int64_t> tokens((size_t) count, 0);
+        std::vector<float> block((size_t) count * core::kCompiledGeometry.hc_dim(), 0.0f);
+        const std::span<const float> input(block);
+        std::span<const float> unused;
+        if (second.run_external_lm(tokens, 0, input.subspan(1), unused, ignored) ||
+            second.run_external_lm(std::span<const int64_t>(tokens).first(tokens.size() - 1), 0, input, unused, ignored) ||
+            second.run_external_lm(tokens, 1, input, unused, ignored) || second.stats().tokens != 0)
+            return fail(err, "tail consumed a partial or displaced block");
+        return true;
     }
 
     static bool round_trip(LayerSegment& seg, std::span<const int64_t> prefix, std::string& err) {
@@ -144,15 +172,11 @@ struct LayerCheck {
             if (block.size() != tokens.size() * head.geometry().hc_dim() || first.layer_major_mid())
                 return fail(err, "incomplete head block");
             std::string ignored;
-            if (second.run_external_lm(tokens, confirmed, block.subspan(1), unused, ignored) ||
-                second.run_external_lm(tokens.first(tokens.size() - 1), confirmed, block, unused, ignored) ||
-                second.run_external_lm(tokens, confirmed + 1, block, unused, ignored) ||
-                second.stats().tokens != confirmed) return fail(err, "tail consumed a partial or displaced block");
-            ++rejected;
             if (sample) start = Clock::now();
             if (!second.run_external_lm(tokens, confirmed, block, unused, err)) return false;
             if (sample) sample->tail.run_ns += elapsed_ns(start);
             if (second.run_external_lm(tokens, confirmed, block, unused, ignored)) return fail(err, "replayed committed block");
+            ++rejected;
             const auto end = confirmed + (int64_t) tokens.size();
             if (!unused.empty() || second.layer_major_mid() || out.output.next != end || out.boundary.next != end ||
                 first.stats().tokens != end || second.stats().tokens != end) return fail(err, "incomplete tail block");
@@ -235,7 +259,7 @@ struct LayerCheck {
             std::printf("%s{\"pos\":%lld,\"layer\":%lld,\"device\":%s,\"ids\":[", &record == &reference.front() ? "" : ",",
                         (long long) record.pos, (long long) record.layer, record.device_rows ? "true" : "false");
             for (size_t index = 0; index < record.ids.size(); ++index) std::printf("%s%d", index ? "," : "", record.ids[index]);
-            std::printf("],\"blob\":%zu,\"uploads\":[", record.uploads.front().second);
+            std::printf("],\"blob\":%zu,\"uploads\":[", record.uploads.empty() ? size_t(0) : record.uploads.front().second);
             for (size_t index = 0; index < record.uploads.size(); ++index) {
                 std::printf("%s%d", index ? "," : "", record.uploads[index].first);
             }

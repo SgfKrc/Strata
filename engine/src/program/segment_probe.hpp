@@ -13,6 +13,8 @@
 namespace strata::program::parity {
 
 enum class Path { Whole, Native, External };
+// Probe-only fault switches for the fixed service; never part of the service Options.
+enum class ServiceFault { None, Retry, Closed };
 
 using Ranking = std::vector<std::pair<int32_t, int32_t>>;
 
@@ -117,6 +119,6 @@ void check_windows(const SegmentOptions& base, int64_t cut, const std::vector<in
                    const Ranking& ranked, int64_t slots, const HostPlan& host);
 void loopback(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& prompt, int64_t chunk,
               const std::string& session, uint16_t port, const std::string& scenario, const service::Options& options,
-              LayerCheck* layer, uint32_t frame, const Ranking* gpu_experts);
+              ServiceFault fault, LayerCheck* layer, uint32_t frame, const Ranking* gpu_experts);
 
 }  // namespace strata::program::parity
