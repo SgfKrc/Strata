@@ -4,6 +4,7 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
+#include "strata/prefill/prefill_diag.hpp"
 #include "strata/prefill/prefill.hpp"
 
 #include <cuda_runtime.h>
@@ -33,7 +34,7 @@ struct PrefetchSide {
 };
 
 struct PrefetchRun {
-    using Mode = prefill::Prefill::LmPrefetch;
+    using Mode = prefill::LmPrefetch;
     Mode mode;
     uint64_t walk_ns = 0;
     PrefetchSide head, tail;
@@ -42,7 +43,7 @@ struct PrefetchRun {
         return mode == Mode::Demand ? "demand" : mode == Mode::All ? "all" : "previous";
     }
 
-    bool account(const std::vector<prefill::Prefill::LmLayer>& trace, int64_t cut, std::string& err) {
+    bool account(const std::vector<prefill::LmLayer>& trace, int64_t cut, std::string& err) {
         const auto& geometry = core::kCompiledGeometry;
         for (size_t index = 0; index < trace.size(); ++index) {
             const auto& record = trace[index];
@@ -86,9 +87,9 @@ struct PrefetchRun {
 
 struct LayerCheck {
     using Prefill = prefill::Prefill;
-    using Trace = std::vector<Prefill::LmLayer>;
+    using Trace = std::vector<prefill::LmLayer>;
     int64_t head_cap = 0, tail_cap = 0;
-    Prefill::LmPinFault fault = Prefill::LmPinFault::None;
+    prefill::PinFault fault = prefill::PinFault::None;
     bool fallback = false;
     int64_t head_fit = 0, tail_fit = 0, size = 0;
     int64_t confirmed = 0, rejected = 0, restored = 0;
@@ -101,7 +102,7 @@ struct LayerCheck {
         confirmed = rejected = restored = 0;
         const auto previous_size = size;
         head_fit = first.prepare_external_lm(rows, head_cap, decline);
-        if (head_fit) tail_fit = second.prepare_external_lm(rows, tail_cap, decline, fault);
+        if (head_fit) tail_fit = second.prepare_external_lm(rows, tail_cap, decline);
         size = prefill::lm_even_size(rows, chunk, std::min(head_fit, tail_fit));
         if (!reference.empty() && previous_size != size) return fail(err, "changed super-chunk layout");
         if (!size) {

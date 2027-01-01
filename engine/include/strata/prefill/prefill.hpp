@@ -57,6 +57,8 @@ struct PrefillStats {
 namespace strata::core { class MtpDrafter; }
 namespace strata::prefill {
 
+class PrefillDiag;
+
 /// HIP: one tiny BF16 and one tiny FP16 product on a private handle, so the first prompt does not pay hipBLAS's one-time
 /// library loads (about 2.5 s on an R9700); once per device, later calls wait for the first and return.  Safe to call from a
 /// thread before the expert arena loads.  STRATA_PREFILL_WARM=0 makes it a no-op.  Nothing on CUDA / SYCL.
@@ -280,6 +282,11 @@ public:
 
     const PrefillStats& stats() const { return stats_; }
 
+    /// Optional probe/test diagnostic boundary (include/strata/prefill/prefill_diag.hpp).  The caller owns the
+    /// object; null (the default): no observation, failure injection or prefetch override, the production path.
+    void set_diag(PrefillDiag* diag) { diag_ = diag; }
+    PrefillDiag* diag() const { return diag_; }
+
     /// multi-GPU: the experts the peer GPU holds are computed THERE for every prompt chunk (up to `cap_rows` routed
     /// rows per layer; the rest of the peer's experts are read by this GPU over P2P).  Allocates the peer's buffers for
     /// chunks of up to init's `chunk` tokens.  Needs P2P between the two cards.
@@ -289,10 +296,6 @@ public:
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
-    /// Diagnostic only. Unlike a drafter tap this observes all FP32 streams at a chosen
-    /// layer input, including any handoff upload. Same lifetime as on_chunk.
-    int64_t observe_before_layer = -1;
-    decltype(on_chunk) on_layer_rows;
     /// DFlash2 prompt taps (CUDA / HIP, single stage): before `run`, ask for the completed output of each layer in `layers` (zero-based; the
     /// mean of the hc streams) for the prompt rows at positions >= `first_pos`, at most `cap_rows` rows per chunk (a staging buffer of
     /// cap_rows x layers x n_embd floats is allocated at the first chunk).  After each chunk that has such rows, on_taps(taps
@@ -355,21 +358,8 @@ public:
     using ExternalHandoff = std::function<bool(const float* rows, int64_t count, int64_t pos0, std::string& err)>;
     void set_external_handoff(ExternalHandoff fn) { ext_handoff_ = std::move(fn); }
 
-    enum class LmPrefetch { Default, Demand, All, Previous };
-    LmPrefetch lm_prefetch_mode = LmPrefetch::Default;
-    struct LmLayer {
-        int64_t layer, pos, capacity;
-        bool device_rows;
-        std::vector<int32_t> ids;
-        std::vector<float> weights;
-        std::vector<std::pair<int32_t, size_t>> uploads;
-        std::vector<std::pair<int32_t, bool>> early_reads{};
-        uint64_t early_wait_ns = 0, demand_wait_ns = 0, drain_ns = 0;
-    };
-    std::function<void(LmLayer&&)> on_lm_layer;
-    void set_staged_observer(std::function<void(LmLayer&&)> observer);
-    enum class LmPinFault { None, Tables, Rows };
-    int64_t prepare_external_lm(int64_t rows, int64_t cap, std::string& why, LmPinFault fault = LmPinFault::None);
+    /// External layer-major hand-off walk (K-Strata P1.2): reserve a super-chunk, agree its layout and run it.
+    int64_t prepare_external_lm(int64_t rows, int64_t cap, std::string& why);
     bool agree_external_lm(int64_t rows, int64_t cut, int64_t chunk, int64_t cap, std::string& err);
     bool run_external_lm(std::span<const int64_t> tokens, int64_t pos, std::span<const float> input,
                          std::span<const float>& output, std::string& err);
@@ -488,7 +478,7 @@ private:
     // Layer-major prefill: the super-chunk's buffers for an n-token prompt (its size, 0 = not this prompt: `why`),
     // the run, and the buffers given back after it.  `cap` (> 0): at most that many tokens (a layer split's stages
     // share one size); lm_prepare_chain sizes every stage of a split.
-    int64_t lm_prepare(int64_t n, std::string& why, bool has_img, int64_t cap = 0, LmPinFault fault = LmPinFault::None);
+    int64_t lm_prepare(int64_t n, std::string& why, bool has_img, int64_t cap = 0);
     int64_t lm_prepare_chain(int64_t n, std::string& why, bool has_img);
     void lm_release_chain();
     bool run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
@@ -559,6 +549,7 @@ private:
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    PrefillDiag* diag_ = nullptr;
     PrefillStats stats_;
 };
 

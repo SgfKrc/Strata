@@ -5,6 +5,7 @@
 #include "segment_crc.hpp"
 #include "strata/artifact/gguf_split.hpp"
 #include "strata/core/expert_source.hpp"
+#include "strata/prefill/prefill_diag.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/program/segment_window.hpp"
 
@@ -18,6 +19,7 @@ using namespace wire;
 using Tokens = std::vector<int32_t>;
 using History = std::vector<int64_t>;
 using prefill::Prefill;
+using prefill::PrefillDiag;
 
 uint64_t prefix(std::span<const int64_t> history) {
     return core::session_hash64(history.data(), history.size_bytes(), 0);
@@ -70,7 +72,7 @@ struct ServiceTiming {
     }
 };
 
-uint64_t route_digest(std::span<const Prefill::LmLayer> trace, int64_t begin, int64_t end, int64_t rows);
+uint64_t route_digest(std::span<const prefill::LmLayer> trace, int64_t begin, int64_t end, int64_t rows);
 
 struct GpuExperts {
     StaticExperts experts;
@@ -142,6 +144,7 @@ struct Stage {
     kernels::cpu::ExpertPool pool{4, false};
     std::optional<GpuExperts> gpu;
     SegmentWindow window;
+    PrefillDiag diag;
     std::unique_ptr<Prefill> prompt;
     History history;
     LayerCheck* layer = nullptr;
@@ -253,29 +256,36 @@ struct Stage {
         return model;
     }
     void observe_rows(const Plan& plan, Result& rows, int64_t base = 0) {
-        prompt->observe_before_layer = plan.cut;
-        prompt->on_layer_rows = record(rows.boundary, base);
+        diag.observe_before_layer = plan.cut;
+        diag.on_layer_rows = record(rows.boundary, base);
         prompt->on_chunk = record(rows.output, base);
     }
     void init_prompt(const Plan& p, Prefill::ExternalHandoff handoff, Result* rows = nullptr) {
         if (!p.prefill) return;
         prompt = std::make_unique<Prefill>();
+        diag = PrefillDiag{};
+        prompt->set_diag(&diag);
         prompt->set_stage(segment.layer_begin(), segment.layer_end(), nullptr);
         if (handoff) prompt->set_external_handoff(std::move(handoff));
         if (rows) observe_rows(p, *rows);
+        auto collect = [this](prefill::LmLayer&& record) { trace.push_back(std::move(record)); };
+        if (p.super) {
+            diag.on_layer = collect;
+            diag.observe |= PrefillDiag::ObserveLayerMajor;
+        } else if (measure_prefill) {
+            diag.on_layer = collect;
+            diag.observe |= PrefillDiag::ObserveStaged;
+        }
         const auto* cache = gpu ? gpu->cache() : nullptr;
         check(prompt->init(segment.weights(), segment.geometry(), segment.session(), segment.experts(), cache,
                            cache ? gpu->experts.residency.data() : nullptr, p.chunk, segment.stream(), err), err);
-        auto collect = [this](Prefill::LmLayer&& record) { trace.push_back(std::move(record)); };
         if (p.super) {
             require(layer && (p.service || layer->size == p.super), "missing layer plan");
             layer->size = p.super;
-            prompt->on_lm_layer = collect;
             fit = prompt->prepare_external_lm(p.prefill, segment.layer_begin() ? layer->tail_cap : layer->head_cap, err);
             check(fit >= p.super && prompt->agree_external_lm(p.prefill, p.cut, p.chunk, p.super, err), err);
         } else if (measure_prefill) {
             layer->size = p.chunk;
-            prompt->set_staged_observer(collect);
         }
     }
     void observe_boundary(std::span<const float> rows) {
@@ -867,7 +877,7 @@ struct LayerTransfer {
     }
 };
 
-uint64_t route_digest(std::span<const Prefill::LmLayer> trace, int64_t begin, int64_t end, int64_t rows) {
+uint64_t route_digest(std::span<const prefill::LmLayer> trace, int64_t begin, int64_t end, int64_t rows) {
     core::SessionIdentityBuilder digest(0);
     for (const auto& layer : trace) {
         if (layer.layer < begin || layer.layer >= end || layer.pos >= rows) continue;

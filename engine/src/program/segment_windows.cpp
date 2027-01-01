@@ -7,6 +7,7 @@
 #include "strata/program/segment_window.hpp"
 #include "strata/program/runtime_config.hpp"
 #include "strata/program/split_ring.hpp"
+#include "strata/prefill/prefill_diag.hpp"
 #include "strata/prefill/prefill.hpp"
 
 #include <array>
@@ -472,7 +473,10 @@ bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& pr
         LayerCheck::Trace trace, tail_trace;
         std::optional<Result> measured;
         int64_t front_pos = 0, back_pos = 0;
+        prefill::PrefillDiag diag_first, diag_second;
         prefill::Prefill first, second;
+        first.set_diag(&diag_first);
+        second.set_diag(&diag_second);
         first.set_stage(0, head.seg.layer_end(), split ? &second : nullptr);
         if (split) second.set_stage(cut, -1, nullptr);
         auto init = [&](prefill::Prefill& prefill, Stage& stage, SlotLoan* loan) {
@@ -483,11 +487,23 @@ bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& pr
                                 loan ? stage.experts.cache.device_slot(loan->first) : nullptr, loan ? loan->bytes : 0);
         };
         if (rows) {
-            first.observe_before_layer = cut;
-            first.on_layer_rows = record(rows->boundary);
+            diag_first.observe_before_layer = cut;
+            diag_first.on_layer_rows = record(rows->boundary);
             first.on_chunk = record(rows->output);
-            if (layer) first.on_lm_layer = [&](auto&& record) { trace.push_back(std::move(record)); };
-            else first.force_chunk(chunk, n - 1 <= chunk, false);
+            if (layer) {
+                diag_first.on_layer = [&](auto&& record) { trace.push_back(std::move(record)); };
+                diag_first.observe |= prefill::PrefillDiag::ObserveLayerMajor;
+            } else first.force_chunk(chunk, n - 1 <= chunk, false);
+        }
+        if (host && !host->plan.trace_experts && !single) {
+            auto& result = measured.emplace(n - 1, chunk, g.hc_dim(), true);
+            diag_second.observe_before_layer = cut;
+            diag_second.on_layer_rows = record(result.boundary);
+            second.on_chunk = record(result.output);
+            diag_first.on_layer = [&](auto&& item) { trace.push_back(std::move(item)); };
+            diag_second.on_layer = [&](auto&& item) { tail_trace.push_back(std::move(item)); };
+            diag_first.observe |= prefill::PrefillDiag::ObserveStaged;
+            diag_second.observe |= prefill::PrefillDiag::ObserveStaged;
         }
         size_t total = 0;
         if (loan_trial && cudaMemGetInfo(&decode->free_before, &total) != cudaSuccess) return fail(err, "no device memory sample");
@@ -498,13 +514,6 @@ bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& pr
             host->prompt_ids.resize((n - 1) * g.n_layers * g.n_expert_used);
             host->trace_stage(first, head.seg, n - 1, chunk, front_pos);
             host->trace_stage(second, tail.seg, n - 1, chunk, back_pos);
-        } else if (host && !single) {
-            auto& result = measured.emplace(n - 1, chunk, g.hc_dim(), true);
-            second.observe_before_layer = cut;
-            second.on_layer_rows = record(result.boundary);
-            second.on_chunk = record(result.output);
-            first.set_staged_observer([&](auto&& item) { trace.push_back(std::move(item)); });
-            second.set_staged_observer([&](auto&& item) { tail_trace.push_back(std::move(item)); });
         }
         const auto start = decode ? Clock::now() : Clock::time_point{};
         if (!first.run(prompt.data(), n - 1, 0, err)) return false;

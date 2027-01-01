@@ -9,6 +9,7 @@
 #include "../backends/cuda/startup.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/prefill_diag.hpp"
 #include "strata/prefill/pp_pool_tracker.hpp"
 #include "strata/prefill/residency.hpp"
 #include "strata/execution/runtime_policy.hpp"
@@ -2015,7 +2016,6 @@ struct Prefill::Impl {
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
     uint64_t region_bytes = 0;
     PrefillStats* stats = nullptr;
-    std::function<void(LmLayer&&)> staged_observer;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     strata::kernels::KvHostPools stage;
     int32_t* ident_table = nullptr;
@@ -2094,6 +2094,16 @@ struct Prefill::Impl {
         float* R2 = nullptr;
         cudaEvent_t ev_in[2] = {}, ev_done[2] = {}, ev_out[2] = {};
     } lm;
+    // diagnostic boundary (PrefillDiag): snapshotted in init so a run and its layout agree
+    LmPrefetch lm_prefetch = LmPrefetch::Default;   // research prefetch mode (diag->lm_prefetch)
+    bool lm_prefetch_default = true;                // STRATA_LM_PREFETCH resolved at init (Default mode)
+    std::FILE* lm_flow = nullptr;                   // STRATA_LM_FLOW / diag->lm_flow sink, owned from init to reset
+    bool lm_flow_owned = false;
+    void close_lm_flow() {
+        if (lm_flow_owned && lm_flow != nullptr) std::fclose(lm_flow);
+        lm_flow = nullptr;
+        lm_flow_owned = false;
+    }
 };
 
 namespace {
@@ -2212,6 +2222,7 @@ void Prefill::reset() {
 
 void Prefill::release() {
     if (!impl_) return;
+    impl_->close_lm_flow();
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
@@ -3023,6 +3034,43 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         err = "prefill: the stage's layer range is wrong";
         return false;
     }
+    // M7/diagnostic boundary: resolve the probe/test boundary and refuse incompatible combinations BEFORE the
+    // allocations below (the second stager, the hand-off buffers, lm_by_default_ changes in prepare_external_lm).
+    // An absent diag leaves every production path exactly as before.
+    const LmPrefetch lm_mode = diag_ != nullptr ? diag_->lm_prefetch : LmPrefetch::Default;
+    m.lm_prefetch = lm_mode;
+    {
+        const char* prefetch = std::getenv("STRATA_LM_PREFETCH");
+        m.lm_prefetch_default = prefetch == nullptr || prefetch[0] != '0';
+    }
+    if (lm_mode == LmPrefetch::Previous) {
+        bool external_stage = lm_previous_prefetch_stage(next_ != nullptr, stage_lb_, (bool) ext_handoff_);
+#ifdef STRATA_WITH_LOOP
+        if (cyc_ != nullptr) external_stage = false;
+#endif
+        if (!external_stage) { err = "previous-block prefetch requires a single external layer walk"; return false; }
+    }
+    if (diag_ != nullptr && diag_->observes(PrefillDiag::ObserveStaged)) {
+        // the same ring carve() will lay out, so the stream-all walk is known before spending the layout
+        const size_t T_obs = (size_t) chunk;
+        int ring = m.slab ? std::min(STAGE_GRP, ring_slots(T_obs)) : ring_slots(T_obs);
+        if (ring_room_ > 0 && ring > STAGE && ring_room_base_ != nullptr) {
+            const int nstage = m.slab ? STAGE_GRP : stage_slots(T_obs);
+            const int64_t room = std::min<int64_t>((int64_t) ring_room_,
+                std::min<int64_t>((int64_t) ring_cap() - nstage,
+                                  (int64_t) (ring_room_bytes_ / (uint64_t) MAXBLOB())));
+            if (room > 0 && ring_room_active_) ring = nstage + (int) room;
+        }
+        if (ring > STAGE && (int64_t) chunk >= stream_all_min() && src != nullptr) {
+            err = "prefill: staged observation cannot trace the stream-all walk";
+            return false;
+        }
+    }
+    if (diag_ != nullptr && diag_->on_layer_rows && diag_->observe_before_layer >= stage_lb_ &&
+        diag_->observe_before_layer < stage_le_ && pf_r16()) {
+        err = "prefill: FP32 layer observation requires STRATA_PF_R16=0";
+        return false;
+    }
     // the CPU share's staged-chunk limit, before the ring is sized below (a caller that sizes loans first armed it)
     arm_cpu_share(cpu_pool_ != nullptr);
     if (strata::core::rdna23_active() && m.cpu_layers == 0 && !m.cpu_pend && m.cpu_c_ms == 0 && m.cpu_g_ms == 0) {
@@ -3119,7 +3167,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             m.stager->batch = std::clamp(want, 1, Stager::kMaxBatch);
         }
         int workers = threads;
-        if (lm_prefetch_mode == LmPrefetch::Previous) {
+        if (lm_mode == LmPrefetch::Previous) {
             if (threads < 2 || m.stager->kRing < 4) {
                 err = "previous-block prefetch needs at least two workers and four host slots";
                 return false;
@@ -3136,7 +3184,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     const int host_slots = m.stager->kRing + (m.lm_demand ? m.lm_demand->kRing : 0);
     pf_mark("init: stager ring (pinned host buffers)", tr_last, (uint64_t) host_slots * (uint64_t) MAXBLOB());
-    if (lm_prefetch_mode != LmPrefetch::Default) {
+    if (lm_mode != LmPrefetch::Default) {
         for (const auto* queue : {m.stager.get(), m.lm_demand.get()}) {
             if (queue && std::count(queue->pinned.begin(), queue->pinned.end(), 1) != queue->kRing) {
                 err = "prefetch comparison requires fully pinned host rings";
@@ -3406,6 +3454,21 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
                      (unsigned long long) o.tr_n, (long long) (o.tr_asked >> 20), (long long) o.tr_drop,
                      (long long) (Prefill::bytes_needed(g, ss, chunk, src != nullptr) >> 20), (long long) (o.used >> 20));
     { int wd = 0; if (cudaGetDevice(&wd) == cudaSuccess) warm_gemm_libraries(wd); else (void) cudaGetLastError(); }
+    // M7: resolve the layer-major flow sink once per init (diag explicit target, else STRATA_LM_FLOW); the
+    // sink lives from a successful init to reset()/destructor, never a static first-call capture.
+    m.close_lm_flow();
+    {
+        const char* flow_value = (diag_ != nullptr && !diag_->lm_flow.empty()) ? diag_->lm_flow.c_str()
+                                                                               : std::getenv("STRATA_LM_FLOW");
+        const LmFlowSpec flow = parse_lm_flow(flow_value);
+        if (flow.enabled) {
+            if (flow.to_stderr) m.lm_flow = stderr;
+            else {
+                m.lm_flow = std::fopen(flow.path.c_str(), "a");
+                m.lm_flow_owned = m.lm_flow != nullptr;
+            }
+        }
+    }
     pf_mark("init: warm_gemm_libraries (BLAS handles, workspaces)", tr_last);
     return true;
 }
@@ -4519,10 +4582,6 @@ int64_t Prefill::plan_chunk(int64_t n) const {
     if (pipe <= 0.0 || hand_in_ != nullptr || stages < 2) return 0;
     return pipeline_chunk(n, impl_->T, stages, pipe > 1.0 ? pipe : 0.0);
 }
-void Prefill::set_staged_observer(std::function<void(LmLayer&&)> observer) {
-    impl_->staged_observer = std::move(observer);
-}
-
 void Prefill::force_chunk(int64_t chunk, bool single, bool planned) {
     force_chunk_ = chunk;
     force_single_ = single;
@@ -5817,7 +5876,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
         const strata::kernels::cpu::ExpertLayout& lay0 = strata::kernels::cpu::expert_layout();
         const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
-        if (stream_all && m.staged_observer) { err = "prefill: staged observation cannot trace the stream-all walk"; return false; }
+        const bool staged_obs = diag_ != nullptr && diag_->observes(PrefillDiag::ObserveStaged);
+        if (stream_all && staged_obs) { err = "prefill: staged observation cannot trace the stream-all walk"; return false; }
         // the CPU share: this chunk takes the pool if no other stage of a layer split has it now (released at the end
         // of the chunk, after the last layer's CPU thread is joined)
         struct PoolHold {
@@ -6286,11 +6346,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
             core::progress_at("reading the prompt (batched): layer", l, p0);   // #251: a stall names layer and chunk
             const core::LayerView v(*m.wt, l);
-            if (l == observe_before_layer && on_layer_rows) {
+            if (diag_ != nullptr && diag_->observe_before_layer == l && diag_->on_layer_rows) {
                 if (pf_r16()) { err = "prefill: FP32 layer observation requires STRATA_PF_R16=0"; return false; }
                 const auto status = cudaStreamSynchronize(m.cs);
                 if (status != cudaSuccess) { err = cudaGetErrorString(status); return false; }
-                if (!on_layer_rows(m.R, T, p0, err)) return false;
+                if (!diag_->on_layer_rows(m.R, T, p0, err)) return false;
             }
             // STRATA_KVA: `kva_layer` means this layer's output has no consumer left for this chunk, so only its
             // state advances; `kva_subst` means the block input itself is replayed from a capture (oracle mode).
@@ -7908,7 +7968,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         core::progress_at("reading the prompt (batched): layer", l, p0);
                         if (on_routes) on_routes(l, ids_h, T * K);   // 149-prefetch: the RAM policy's prompt seed
                         std::optional<LmLayer> staged_trace;
-                        if (m.staged_observer) {
+                        if (staged_obs) {
                             auto& sample = staged_trace.emplace(LmLayer{l, p0, m.T, true, {}, {}, {}});
                             sample.ids.assign(ids_h, ids_h + T * K);
                             sample.weights.resize(T * K);
@@ -10032,7 +10092,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             release_to(m.g->n_expert);
                             }
                         }
-                        if (staged_trace) m.staged_observer(std::move(*staged_trace));
+                        if (staged_trace) diag_->on_layer(std::move(*staged_trace));
                     }
                     pt.mark(kPfCombine, cs);
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)
@@ -11010,7 +11070,7 @@ void Prefill::lm_release() {
     m.lm.S = 0;
 }
 
-int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t cap, LmPinFault fault) {
+int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t cap) {
     Impl& m = *impl_;
     if (m.g == nullptr) { why = "not initialized"; return 0; }
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
@@ -11231,13 +11291,17 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
         have = want_n;
         return true;
     };
-    if (!host_grow(lb.idsw_host, lb.idsw_host_n, idsw) || fault == LmPinFault::Tables ||
+    auto pin_refused = [&](PrefillDiag::PinnedAlloc alloc) {
+        return diag_ != nullptr && diag_->refuses_pin(alloc);
+    };
+    if (!host_grow(lb.idsw_host, lb.idsw_host_n, idsw) || pin_refused(PrefillDiag::PinnedAlloc::RoutingTables) ||
         !host_grow(lb.tab_host, lb.tab_host_n, tab)) {
         why = "no pinned RAM for the routing tables"; return 0;
     }
     if (!r_dev || lb.external_end) {
         int32_t* rh = (int32_t*) lb.R_host;
-        const bool ok = fault != LmPinFault::Rows && host_grow(rh, lb.R_host_n, (size_t) s_use * D);
+        const bool ok = !pin_refused(PrefillDiag::PinnedAlloc::ResidualRows) &&
+                        host_grow(rh, lb.R_host_n, (size_t) s_use * D);
         lb.R_host = (float*) rh;
         if (!ok) { why = "no pinned RAM for the residual rows"; return 0; }
     }
@@ -11339,7 +11403,7 @@ void Prefill::lm_release_chain() {
         if (p->impl_) p->lm_release();
 }
 
-int64_t Prefill::prepare_external_lm(int64_t rows, int64_t cap, std::string& why, LmPinFault fault) {
+int64_t Prefill::prepare_external_lm(int64_t rows, int64_t cap, std::string& why) {
     if (!impl_ || !impl_->g || !impl_->ss || impl_->ss->meta_only || impl_->ss->shared_kv ||
         impl_->lm.S || next_ || next_run_.valid() || hand_in_ || ext_rows_ || embd_rows ||
         (stage_lb_ == 0 ? !ext_handoff_ : bool(ext_handoff_)) || rows <= 0 || rows > impl_->ss->max_cells ||
@@ -11352,7 +11416,7 @@ int64_t Prefill::prepare_external_lm(int64_t rows, int64_t cap, std::string& why
 #endif
     lm_by_default_ = false;
     impl_->lm.external_end = rows;
-    const auto fit = lm_prepare(rows, why, false, cap, fault);
+    const auto fit = lm_prepare(rows, why, false, cap);
     if (!fit) release_external_lm();
     return fit;
 }
@@ -11417,6 +11481,10 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
 // the streamed experts cost is shared by the prompts.  A single segment with no sessions given is exactly the usual run.
 bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     if (impl_ && impl_->lm.external_end) { err = "prefill: external super-chunk reserved"; return false; }
+    if (impl_ && impl_->lm_prefetch == LmPrefetch::Previous) {
+        err = "previous-block prefetch requires a single external layer walk";
+        return false;
+    }
     err.clear();
     if (segs.empty()) { err = "prefill: no prompt"; return false; }
 #if defined(STRATA_GPU_METAL)
@@ -12357,10 +12425,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     std::vector<int> pf_job((size_t) NEr, -1);   // the layer's prefetch: expert -> stager job (-1: not streamed)
     // every streamed expert of layer l, in id order, to the stager - started with the layer's attention halves, so
     // the NVMe / page-cache reads overlap them (at a super-chunk's size nearly every expert is routed)
-    static const bool pf_default = [] { const char* e = std::getenv("STRATA_LM_PREFETCH"); return e == nullptr || e[0] != '0'; }();
-    const bool selective = lm_prefetch_mode == LmPrefetch::Previous;
-    const bool pf_on = lm_prefetch_mode == LmPrefetch::Default ? pf_default : lm_prefetch_mode != LmPrefetch::Demand;
-    const bool measure_reads = lm_prefetch_mode != LmPrefetch::Default && on_lm_layer;
+    // prefetch mode and its env default were resolved once in init (a reused Prefill can change them there)
+    const bool selective = m.lm_prefetch == LmPrefetch::Previous;
+    const bool pf_on = m.lm_prefetch == LmPrefetch::Default ? m.lm_prefetch_default : m.lm_prefetch != LmPrefetch::Demand;
+    const bool lm_observe = diag_ != nullptr && diag_->observes(PrefillDiag::ObserveLayerMajor);
+    const bool measure_reads = m.lm_prefetch != LmPrefetch::Default && lm_observe;
     if (selective) {
         if (!lb.external_end || !m.lm_demand || multi) {
             err = "previous-block prefetch requires a single external layer walk";
@@ -12433,7 +12502,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         if (on_routes) on_routes(l, ids_h, rows);
         LmLayer trace{l, pos0 + supers[(size_t) lm_flow_sci].front().c0, S, lb.r_dev, {}, {}, {}};
-        if (on_lm_layer) {
+        if (lm_observe) {
             trace.ids.assign(ids_h, ids_h + rows);
             trace.weights.assign(w_h, w_h + rows);
         }
@@ -12669,7 +12738,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             ++stats_.experts_streamed;
             ++lm_streamed;
             lm_bytes += (uint64_t) bb;
-            if (on_lm_layer) trace.uploads.emplace_back(e, bb);
+            if (lm_observe) trace.uploads.emplace_back(e, bb);
             return true;
         };
         const size_t mmq_gub = (fp16_l || q4s_l) ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N);
@@ -12952,15 +13021,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 if (job >= 0) trace.early_reads.emplace_back(expert, m.stager->copied((size_t) job));
             }
         }
-        if (on_lm_layer) on_lm_layer(std::move(trace));
+        if (lm_observe) diag_->on_layer(std::move(trace));
         // STRATA_LM_FLOW=<path|1>: one JSON line per layer and super-chunk after its expert pass.  This is the only
         // per-layer traffic record of the layer-major walk (lm_prepare declines STRATA_PREFILL_DUMP_R_ALL).  The
         // sets are the routed experts of each sub-chunk (tsub rows) and of the whole super-chunk (union).
-        if (const char* flow = std::getenv("STRATA_LM_FLOW"); flow != nullptr && flow[0] != '\0') {
-            static std::FILE* const flow_f = [flow]() -> std::FILE* {
-                return std::strcmp(flow, "1") == 0 ? stderr : std::fopen(flow, "a");
-            }();
-            if (flow_f != nullptr) {
+        if (std::FILE* flow_f = m.lm_flow) {
                 const int64_t Tsub = std::max<int64_t>(1, tsub);
                 std::vector<uint8_t> seen((size_t) NEr, 0);
                 int64_t sum_sub_unique = 0;
@@ -12985,7 +13050,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                              (long long) flow_prefetched, (long long) flow_unused,
                              kpath, lb.r_dev ? "vram" : "host", ms_since(th0));
                 std::fflush(flow_f);
-            }
         }
         if (selective) lb.previous_counts[(size_t) (l - LB)] = std::move(cnt);
         return true;
@@ -13185,10 +13249,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                     continue;
                 }
-                if (l == observe_before_layer && on_layer_rows) {
+                if (diag_ != nullptr && diag_->observe_before_layer == l && diag_->on_layer_rows) {
                     const auto status = cudaStreamSynchronize(cs);
                     if (status != cudaSuccess) { err = cudaGetErrorString(status); return false; }
-                    if (!on_layer_rows(m.R, T, p0, err)) return false;
+                    if (!diag_->on_layer_rows(m.R, T, p0, err)) return false;
                 }
                 const core::LayerView v(*m.wt, l);
                 if (l == 1 && ple_on && !ple_land(gi, T)) return false;
@@ -13820,6 +13884,10 @@ bool Prefill::reserve_uploads(int64_t T) {
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err, bool allow_cached_images) {
     if (impl_ && impl_->lm.external_end) { err = "prefill: external super-chunk reserved"; return false; }
+    if (impl_ && impl_->lm_prefetch == LmPrefetch::Previous) {
+        err = "previous-block prefetch requires a single external layer walk";
+        return false;
+    }
     // A caller lends the external input for one invocation only, including early failures.
     struct ExternalInput {
         Prefill& p;
@@ -14020,4 +14088,3 @@ bool Prefill::run_into_slot(core::SessionState& dst_ss, const int64_t* tokens, i
 }
 
 }  // namespace strata::prefill
-

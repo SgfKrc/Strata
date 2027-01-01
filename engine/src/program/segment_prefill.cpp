@@ -6,6 +6,7 @@
 #include "strata/core/device.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/prefill/prefill_diag.hpp"
 #include "strata/prefill/prefill.hpp"
 
 #include <cuda_runtime.h>
@@ -23,6 +24,7 @@ namespace {
 namespace core = strata::core;
 namespace parity = strata::program::parity;
 using strata::prefill::Prefill;
+using strata::prefill::PrefillDiag;
 using strata::program::LayerSegment;
 using strata::program::SegmentOptions;
 using parity::fail;
@@ -83,7 +85,7 @@ Options parse(int argc, char** argv) {
         if (key == "--help" || key == "-h") { usage(); std::exit(0); }
         if (key == "--check") { o.check = true; continue; }
         if (key == "--expert-prefetch") {
-            o.layer.prefetch = {{Prefill::LmPrefetch::Demand}};
+            o.layer.prefetch = {{strata::prefill::LmPrefetch::Demand}};
             continue;
         }
         if (key == "--allow-fallback") { o.layer.fallback = true; continue; }
@@ -139,8 +141,8 @@ Options parse(int argc, char** argv) {
                 o.fragments.fault != "cancel" && o.fragments.fault != "retry")
                 throw std::invalid_argument("unknown fragment fault");
         } else if (key == "--fail-tail-pin") {
-            if (std::string_view(value) == "tables") o.layer.fault = Prefill::LmPinFault::Tables;
-            else if (std::string_view(value) == "rows") o.layer.fault = Prefill::LmPinFault::Rows;
+            if (std::string_view(value) == "tables") o.layer.fault = strata::prefill::PinFault::Tables;
+            else if (std::string_view(value) == "rows") o.layer.fault = strata::prefill::PinFault::Rows;
             else throw std::invalid_argument("unknown pinned allocation fault");
         } else if (key == "--cut") o.cut = number<int64_t>(value);
         else if (key == "--loopback") o.port = number<uint16_t>(value);
@@ -160,16 +162,16 @@ Options parse(int argc, char** argv) {
     }
     const bool network = o.port >= 0 && o.layer.head_cap;
     if (!o.layer.prefetch.empty() && (!o.check || !o.layer.head_cap || o.layer.fallback ||
-        o.layer.fault != Prefill::LmPinFault::None || o.slots || network || o.windows))
+        o.layer.fault != strata::prefill::PinFault::None || o.slots || network || o.windows))
         throw std::invalid_argument("--expert-prefetch requires --check --super without slots, fallback or faults");
     const bool layer_session = network && !o.scenario.empty();
     if (layer_session && (!o.fragments.fault.empty() || (o.scenario != "clean" && o.scenario != "reconnect" &&
                           o.scenario != "cancel-first" && o.scenario != "cancel")))
         throw std::invalid_argument("invalid layer-major recovery scenario");
     if ((o.serve && !o.fragments.fault.empty()) || (!network && (!o.fragments.fault.empty() || o.fragments.frame)) ||
-        (network && (o.layer.fallback || o.layer.fault != Prefill::LmPinFault::None)))
+        (network && (o.layer.fallback || o.layer.fault != strata::prefill::PinFault::None)))
         throw std::invalid_argument("fragment options require layer-major loopback without fallback");
-    if (o.layer.head_cap || o.layer.tail_cap || o.layer.fallback || o.layer.fault != Prefill::LmPinFault::None) {
+    if (o.layer.head_cap || o.layer.tail_cap || o.layer.fallback || o.layer.fault != strata::prefill::PinFault::None) {
         if (!o.layer.tail_cap) o.layer.tail_cap = o.layer.head_cap;
         for (auto cap : {o.layer.head_cap, o.layer.tail_cap})
             if ((!o.check && !network) || !cap || o.chunk <= 0 || cap > o.base.max_context || cap % o.chunk)
@@ -474,9 +476,12 @@ bool run(Options& o, Path path, Result& out, std::string& err, bool control = fa
             if (!head_cache.emplace().fill(head, o.ranked, o.slots, o.head, err) ||
                 !tail_cache.emplace().fill(tail, o.ranked, o.slots, o.tail, err)) return false;
         }
+        PrefillDiag diag_first, diag_second;
         Prefill first, second;
+        first.set_diag(&diag_first);
+        second.set_diag(&diag_second);
         auto* sample = path == Path::External && !layer.prefetch.empty() ? &layer.prefetch.back() : nullptr;
-        if (sample) first.lm_prefetch_mode = second.lm_prefetch_mode = sample->mode;
+        if (sample) diag_first.lm_prefetch = diag_second.lm_prefetch = sample->mode;
         auto& last = split ? second : first;
         first.set_stage(0, head.layer_end(), path == Path::Native ? &second : nullptr);
         if (split) second.set_stage(o.cut, -1, nullptr);
@@ -491,21 +496,36 @@ bool run(Options& o, Path path, Result& out, std::string& err, bool control = fa
             return p.init(s.weights(), s.geometry(), s.session(), s.experts(), local ? &local->cache : nullptr,
                           local ? local->residency.data() : nullptr, o.chunk, s.stream(), err);
         };
-        if (!init(first, head, head_cache) || (split && !init(second, tail, tail_cache))) return false;
+        // Diagnostics are installed before init so M7's incompatible combinations are refused there.
         if (o.slots) {
-            first.set_staged_observer([&](auto&& item) { trace.push_back(std::move(item)); });
-            if (split) second.set_staged_observer([&](auto&& item) { tail_trace.push_back(std::move(item)); });
+            diag_first.on_layer = [&](auto&& item) { trace.push_back(std::move(item)); };
+            diag_first.observe |= PrefillDiag::ObserveStaged;
+            if (split) {
+                diag_second.on_layer = [&](auto&& item) { tail_trace.push_back(std::move(item)); };
+                diag_second.observe |= PrefillDiag::ObserveStaged;
+            }
         }
+        if (o.check) {
+            auto& last_diag = split ? diag_second : diag_first;
+            last_diag.observe_before_layer = o.cut;
+            last_diag.on_layer_rows = record(out.boundary);
+        }
+        if (!init(first, head, head_cache) || (split && !init(second, tail, tail_cache))) return false;
         if (layer.head_cap && path == Path::External) {
             first.set_external_handoff([](const float*, int64_t, int64_t, std::string& e) {
                 return fail(e, "unexpected ordinary handoff during the external layer walk");
             });
+            if (layer.fault != strata::prefill::PinFault::None) diag_second.set_pin_fault(layer.fault);
             if (!layer.prepare(first, second, n, o.cut, o.chunk, err)) return false;
             if (!layer.size) first.set_external_handoff(ordinary);
         }
         if (layer.size) {
-            first.on_lm_layer = [&](auto&& item) { trace.push_back(std::move(item)); };
-            if (split) second.on_lm_layer = [&](auto&& item) { tail_trace.push_back(std::move(item)); };
+            if (!diag_first.on_layer) diag_first.on_layer = [&](auto&& item) { trace.push_back(std::move(item)); };
+            diag_first.observe |= PrefillDiag::ObserveLayerMajor;
+            if (split) {
+                if (!diag_second.on_layer) diag_second.on_layer = [&](auto&& item) { tail_trace.push_back(std::move(item)); };
+                diag_second.observe |= PrefillDiag::ObserveLayerMajor;
+            }
         } else if (layer.head_cap) {
             routes.resize(head.geometry().n_layers);
             first.on_routes = [&](int64_t source, const int32_t* ids, int64_t count) {
@@ -521,10 +541,6 @@ bool run(Options& o, Path path, Result& out, std::string& err, bool control = fa
             }
             return copy(data, count, pos, e);
         };
-        if (o.check) {
-            last.observe_before_layer = o.cut;
-            last.on_layer_rows = record(out.boundary);
-        }
         // Only the external path re-enters the head at nonzero positions. Keep the
         // original single/multi-chunk property identical across all three paths.
         const bool timed = o.slots && path == Path::External;
@@ -580,7 +596,7 @@ bool run(Options& o, Path path, Result& out, std::string& err, bool control = fa
         if (layer.size) {
             trace.insert(trace.end(), std::make_move_iterator(tail_trace.begin()), std::make_move_iterator(tail_trace.end()));
             const auto streamed = first.stats().experts_streamed + (split ? second.stats().experts_streamed : 0);
-            const bool compare = path != Path::External || (sample && sample->mode != Prefill::LmPrefetch::Demand);
+            const bool compare = path != Path::External || (sample && sample->mode != strata::prefill::LmPrefetch::Demand);
             if (!layer.check(trace, compare, n, streamed, err)) return false;
             if (sample && !sample->account(compare ? trace : layer.reference, o.cut, err)) return false;
         } else if (layer.head_cap) {
@@ -685,7 +701,7 @@ int main(int argc, char** argv) try {
     auto result = execute(!o.layer.head_cap && (o.check || !o.cut) ? Path::Whole : Path::External);
     if (o.check) {
         if (!o.layer.prefetch.empty()) {
-            for (auto mode : {Prefill::LmPrefetch::All, Prefill::LmPrefetch::Previous}) {
+            for (auto mode : {strata::prefill::LmPrefetch::All, strata::prefill::LmPrefetch::Previous}) {
                 o.layer.prefetch.push_back({mode});
                 execute(Path::External, &result);
             }
