@@ -20,6 +20,13 @@ public:
     bool init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int64_t pos, std::string& err,
               const HandoffBuffer* native_input = nullptr, const core::ExpertCache* cache = nullptr, int64_t refills = 0);
     const core::ExpertDispatch& dispatch() const { return dispatch_; }
+    void observe_first_moe(core::Verifier::FirstMoEObserver record) { ver_.observe_first_moe(std::move(record)); }
+    struct DmaStats {
+        std::vector<int64_t> uploads;
+        uint64_t bytes = 0, pinned = 0, gather_ns = 0;
+    };
+    bool enable_expert_dma(std::string& err);
+    const DmaStats* expert_dma() const;
     using Swap = core::async_promo::PromoSwap;
     bool enable_swaps(core::ExpertCache& cache, std::string& err);
     bool queue_swaps(int limit, std::string& err);
@@ -47,6 +54,8 @@ private:
     std::vector<int32_t> residency_;
     std::unique_ptr<core::DeviceArena> table_;
     core::ExpertDispatch dispatch_;
+    struct DmaSource;
+    std::unique_ptr<DmaSource> dma_;
     core::ExpertCache* adaptive_ = nullptr;
     std::vector<Swap> pending_;
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER

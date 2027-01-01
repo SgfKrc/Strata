@@ -5451,6 +5451,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (!moe_combine_parts(g, l, K, mb, parts_ + (size_t) t * K * N, bo_ + t * N, cs, err)) return false;
         }
         }
+        if (l == 0 && first_moe_) {
+            if (T != 1 || !segment_commit_ || !lay.native || !nat_xq_ || hits_in_combine || sg_gated_[grp] ||
+                moe_ac_done_[grp] || remote_opt_ ||
+                !first_moe_({mixed_, w_, shared_, parts_out, bo_, ids_, nat_xq_}, cs)) {
+                err = "verify: expected a native single-row segment with materialized expert parts";
+                return false;
+            }
+        }
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
 #ifdef STRATA_WITH_LOOP

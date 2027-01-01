@@ -10,6 +10,8 @@
 #endif
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstring>
 
 namespace strata::program {
@@ -20,6 +22,79 @@ void serve(void* user, const float* x, const int32_t* ids, int64_t n, int64_t k,
     core::expert_pool_dispatch_multi(d, x, ids, n, k, out, kernels::cpu::NativeArithmetic::WindowInvariant);
 }
 }  // namespace
+
+struct SegmentWindow::DmaSource final : core::ExpertSource {
+    static constexpr auto width = core::kCompiledGeometry.n_expert_used;
+    LayerSegment& seg;
+    core::ExpertDispatch& dispatch;
+    const core::GpuPlanSink sink;
+    HandoffBuffer staging;
+    DmaStats stats;
+    std::array<int32_t, width> experts;
+    std::array<uint8_t*, width> blobs;
+    int64_t current = -1;
+    int count = 0;
+
+    DmaSource(LayerSegment& segment, core::ExpertDispatch& owner) : seg(segment), dispatch(owner), sink(*owner.plan) {}
+
+    void reject() {
+        dispatch.failed = true;
+        dispatch.fail = "window: incomplete expert DMA or invalid T=1 placement";
+        dispatch.fail_layer = dispatch.layers;
+    }
+
+    void begin_layer(int64_t layer, const int32_t* ids, int64_t entries) override {
+        current = -1;
+        count = 0;
+        if (entries != width || layer < seg.layer_begin() || layer >= seg.layer_end() ||
+            dispatch.plan->staging_cap < width) return reject();
+        const auto bytes = kernels::cpu::expert_layout().blob_bytes(layer);
+        std::array<int32_t, width> layers;
+        for (int index = 0; index < width; ++index) {
+            const auto expert = ids[index];
+            if (expert < 0 || expert >= dispatch.n_expert) return reject();
+            if (dispatch.host_res[layer * dispatch.n_expert + expert] >= 0) continue;
+            layers[count] = (int32_t) layer;
+            experts[count] = expert;
+            blobs[count] = reinterpret_cast<uint8_t*>(staging.host()) + count * bytes;
+            ++count;
+        }
+        if (count) {
+            const auto start = std::chrono::steady_clock::now();
+            if (!seg.experts()->copy_blobs(layers.data(), experts.data(), blobs.data(), count)) return reject();
+            stats.gather_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+        }
+        current = layer;
+    }
+
+    bool pcie_layer(int64_t layer) const override { return layer == current && current >= 0; }
+    bool pcie_pinned(int64_t layer, int64_t expert) const override {
+        return pcie_layer(layer) && std::find(experts.begin(), experts.begin() + count, expert) != experts.begin() + count;
+    }
+    const uint8_t* blob(int64_t layer, int64_t expert) override {
+        if (!pcie_layer(layer)) return nullptr;
+        for (int index = 0; index < count; ++index) if (experts[index] == expert) return blobs[index];
+        return nullptr;
+    }
+
+    static void publish(void* context) {
+        auto& source = *static_cast<DmaSource*>(context);
+        source.sink.publish(source.sink.ctx);
+    }
+    static void fetch(void* context, const uint8_t* const* src, int groups, size_t bytes) {
+        auto& source = *static_cast<DmaSource*>(context);
+        const auto& plan = *source.dispatch.plan;
+        source.sink.fetch(source.sink.ctx, src, groups, bytes);
+        if (source.current < 0 || groups != source.count || plan.counts[2] != groups ||
+            plan.counts[0] + groups != width || plan.counts[1] != width ||
+            bytes != kernels::cpu::expert_layout().blob_bytes(source.current)) return source.reject();
+        for (int index = 0; index < groups; ++index)
+            if (src[index] != source.blobs[index] || plan.dst2[index] || plan.ptr2[index] != plan.staging + index * bytes)
+                return source.reject();
+        source.stats.uploads[source.current - source.seg.layer_begin()] += groups;
+        source.stats.bytes += groups * bytes;
+    }
+};
 
 SegmentWindow::SegmentWindow() = default;
 SegmentWindow::~SegmentWindow() {
@@ -111,6 +186,37 @@ bool SegmentWindow::init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int6
     cursor_ = WindowCursor(pos);
     return true;
 }
+
+bool SegmentWindow::enable_expert_dma(std::string& err) {
+    const auto& layout = kernels::cpu::expert_layout();
+    auto* plan = dispatch_.plan;
+    if (!seg_ || !cursor_.idle() || adaptive_ || next_ || native_input_ || dma_ || dispatch_.experts ||
+        dispatch_.fetch_admit || seg_->expert_storage().resident_bytes || !plan || !plan->publish || !plan->fetch ||
+        plan->staging_cap < DmaSource::width || seg_->geometry().n_expert_used != DmaSource::width ||
+        !layout.native || layout.max_blob % sizeof(float)) {
+        err = "window: expert DMA needs a fresh standalone native segment with file-backed misses";
+        return false;
+    }
+#if defined(STRATA_HAVE_Q4S)
+    if (layout.sk) { err = "window: DMA requires layer-sized experts"; return false; }
+#endif
+    auto source = std::make_unique<DmaSource>(*seg_, dispatch_);
+    if (!source->staging.allocate(layout.max_blob / sizeof(float), DmaSource::width, err)) return false;
+    source->stats.pinned = source->staging.bytes();
+    source->stats.uploads.resize(seg_->layer_end() - seg_->layer_begin());
+    ver_.set_always_publish(true);
+    ver_.set_no_pcie_share(false);
+    ver_.set_pcie_mode(0);
+    dispatch_.pcie_num = 256;
+    dispatch_.src = source.get();
+    plan->ctx = source.get();
+    plan->publish = DmaSource::publish;
+    plan->fetch = DmaSource::fetch;
+    dma_ = std::move(source);
+    return true;
+}
+
+const SegmentWindow::DmaStats* SegmentWindow::expert_dma() const { return dma_ ? &dma_->stats : nullptr; }
 
 bool SegmentWindow::enable_swaps(core::ExpertCache& cache, std::string& err) {
 #if defined(STRATA_HAVE_Q4S)
@@ -218,7 +324,7 @@ bool SegmentWindow::check_residency(std::span<const int32_t> expected, std::stri
 }
 
 bool SegmentWindow::chain(SegmentWindow& tail, std::string& err) {
-    if (!seg_ || !tail.seg_ || adaptive_ || tail.adaptive_ || next_ || seg_->layer_begin() || !tail.seg_->output_head() ||
+    if (!seg_ || !tail.seg_ || adaptive_ || tail.adaptive_ || dma_ || tail.dma_ || next_ || seg_->layer_begin() || !tail.seg_->output_head() ||
         seg_->layer_end() != tail.seg_->layer_begin() || tail.native_input_ != &seg_->handoff() ||
         seg_->handoff().rows() != tail.seg_->handoff().rows() || seg_->session().max_cells != tail.seg_->session().max_cells ||
         position() != tail.position() || !cursor_.idle()) {
@@ -251,7 +357,7 @@ bool SegmentWindow::cancel(const core::ConversationCheckpoint& prefix, std::stri
 
 bool SegmentWindow::verify(int64_t pos, std::span<const int32_t> tokens, std::span<const float> input,
                            std::span<int32_t> predictions, std::string& err) {
-    if (!seg_ || native_input_ || !seg_->is_open() || (adaptive_ && tokens.size() != 1) ||
+    if (!seg_ || native_input_ || !seg_->is_open() || ((adaptive_ || dma_) && tokens.size() != 1) ||
         tokens.size() > (size_t) seg_->handoff().rows() ||
         input.size() != (seg_->layer_begin() ? tokens.size() * seg_->handoff().floats_per_row() : 0) ||
         ((next_ || seg_->output_head()) && predictions.size() != tokens.size()) ||

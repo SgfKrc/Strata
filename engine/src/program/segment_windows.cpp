@@ -1,6 +1,7 @@
 // P1.3: compare a native chain and a copy between independent stages with a
 // whole-model T=1 replay. Keep only the reference prefixes on the host.
 #include "segment_probe.hpp"
+#include "segment_expert_parity.hpp"
 #include "segment_layer_major.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/program/segment_window.hpp"
@@ -11,6 +12,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 
@@ -19,6 +21,7 @@ namespace {
 constexpr int width = kernels::kVerifyNarrowT;
 constexpr int replay_steps = 32;
 using Tokens = std::vector<int32_t>;
+using Subset = ExpertParity::Subset;
 
 struct Stage {
     LayerSegment seg;
@@ -198,9 +201,10 @@ struct DecodeSide {
     CacheStats prompt;
     SlotLoan loan;
     SwapTrial swaps;
+    SegmentWindow::DmaStats transfers;
     int fetch_admit = 0, pcie_num = 0;
     int64_t fetch_admitted = 0;
-    int64_t gpu = 0, cpu = 0;
+    int64_t gpu = 0, cpu = 0, cache_hits = 0;
     double pool_ms = 0;
     ExpertStorage before, after_prompt, before_decode, after_decode;
     uint64_t prepare_ns = 0, dma_bytes = 0, verify_ns = 0;
@@ -215,6 +219,7 @@ struct DecodeSide {
             prepare_ns = elapsed_ns(start);
         }
         before = after_prompt = seg.expert_storage();
+        if (plan.pcie) prompt.uploads.resize(seg.layer_end() - seg.layer_begin());
         if (before.pinned_bytes + before.locked_bytes > before.resident_bytes ||
             seg.stats().host_pinned_bytes != prior + before.pinned_bytes || (!pin && before.pinned_bytes))
             return fail(err, "unexpected host expert registration");
@@ -233,7 +238,9 @@ struct DecodeSide {
     bool finish(Stage& stage, int64_t count, std::string& err) {
         const auto& dispatch = stage.window.dispatch();
         const auto layers = stage.seg.layer_end() - stage.seg.layer_begin();
-        gpu = dispatch.cache_hits;
+        const auto* measured = stage.window.expert_dma();
+        cache_hits = dispatch.cache_hits;
+        gpu = cache_hits + dispatch.pcie_experts;
         cpu = dispatch.multi_entries;
         pool_ms = dispatch.ms_run;
         fetch_admit = dispatch.fetch_admit;
@@ -241,9 +248,16 @@ struct DecodeSide {
         pcie_num = dispatch.pcie_num;
         after_decode = stage.seg.expert_storage();
         if (dispatch.experts != count * layers * stage.seg.geometry().n_expert_used || gpu + cpu != dispatch.experts ||
-            cpu != dispatch.cache_refused || cpu != dispatch.multi_misses || dispatch.offload_entries ||
-            dispatch.pcie_experts || dispatch.tail_skipped || fetch_admit || fetch_admitted || pcie_num || (!stage.cache() && gpu))
+            cpu != dispatch.cache_refused || cpu != dispatch.multi_misses || dispatch.offload_entries != dispatch.pcie_experts ||
+            dispatch.tail_skipped || fetch_admit || fetch_admitted || (!stage.cache() && dispatch.cache_hits) ||
+            (measured ? (pcie_num != 256 || cpu) : (pcie_num || dispatch.pcie_experts)))
             return fail(err, "inconsistent window dispatch");
+        if (measured) {
+            transfers = *measured;
+            if (std::accumulate(transfers.uploads.begin(), transfers.uploads.end(), int64_t{0}) != dispatch.pcie_experts ||
+                transfers.bytes != after_decode.file_bytes - before_decode.file_bytes)
+                return fail(err, "expert DMA and file-backed misses disagree");
+        }
         if (!stage.cache()) return true;
         if (stage.cache()->fills() != prompt.fills + stage.refills + swaps.fills) return fail(err, "unexpected cache fills");
         return stage.experts.verify(stage.seg, err);
@@ -260,6 +274,19 @@ struct DecodeSide {
                         fetch_admit, (long long) fetch_admitted, pcie_num, (unsigned long long) prompt.stream_bytes);
             if (!swaps.rounds.empty()) swaps.report();
         } else if (host) {
+            if (host->plan.pcie) {
+                std::printf(",\"pcie_num\":%d,\"bounce_bytes\":%llu,\"gather_ns\":%llu,\"decode_dma_bytes\":%llu,\"cache_hits\":%lld",
+                            pcie_num, (unsigned long long) transfers.pinned, (unsigned long long) transfers.gather_ns,
+                            (unsigned long long) transfers.bytes, (long long) cache_hits);
+                auto counts = [](const char* name, const auto& values) {
+                    std::printf(",\"%s\":[", name);
+                    for (size_t index = 0; index < values.size(); ++index)
+                        std::printf("%s%lld", index ? "," : "", (long long) values[index]);
+                    std::printf("]");
+                };
+                counts("uploads", prompt.uploads);
+                counts("decode_uploads", transfers.uploads);
+            }
             std::printf(",\"ram_bytes\":%llu,\"pinned_bytes\":%llu,\"locked_bytes\":%llu,\"prepare_ns\":%llu,"
                         "\"stream_bytes\":%llu,\"dma\":%lld,\"dma_bytes\":%llu,\"staging_ms\":%.6f,"
                         "\"prompt_ram\":%lld,\"prompt_file_bytes\":%llu,\"decode_ram\":%lld,\"decode_file_bytes\":%llu",
@@ -292,6 +319,8 @@ struct DecodeRun {
     HostReplay* host = nullptr;
     bool pin = false;
     const DecodeRun* retry_of = nullptr;
+    ExpertParity* probe = nullptr;
+    Subset subset = Subset::None;
     DecodeSide head, tail;
     Tokens greedy;
     uint64_t prefill_ns = 0;
@@ -308,14 +337,15 @@ struct DecodeRun {
             return true;
         }
         auto& expected = ref.at(index);
-        if (path != Path::Whole && (!host || !host->plan.swaps || retry_of || (!head.swaps.fills && !tail.swaps.fills)))
+        if (subset == Subset::None && path != Path::Whole &&
+            (!host || !host->plan.swaps || retry_of || (!head.swaps.fills && !tail.swaps.fills)))
             return compare_prediction(expected, got, err);
         if (first_state < 0 && !compare_state(expected.state, got.state, difference)) first_state = index;
         if (first_logits < 0 && std::memcmp(expected.logits.data(), got.logits.data(), got.logits.size() * sizeof(float)))
             first_logits = index;
         for (size_t id = 0; id < got.logits.size(); ++id)
             max_abs = std::max(max_abs, std::abs(double(got.logits[id]) - expected.logits[id]));
-        expected = std::move(got);
+        if (subset == Subset::None) expected = std::move(got);
         return true;
     }
 
@@ -338,10 +368,11 @@ struct DecodeRun {
         auto map = front.experts.residency;
         const auto& last = back.experts.residency;
         const auto start = cut * geometry.n_expert;
-        std::copy(last.begin() + start, last.end(), map.begin() + start);
+        if (!last.empty()) std::copy(last.begin() + start, last.end(), map.begin() + start);
         for (const auto& record : trace) {
             auto& stage = record.layer < cut ? front : back;
             auto& side = record.layer < cut ? head : tail;
+            if (host->plan.pcie) side.prompt.uploads.at(record.layer - stage.seg.layer_begin()) += record.uploads.size();
             for (const auto& [expert, bytes] : record.uploads) {
                 side.prompt.stream_bytes += bytes;
                 if (side.loan.first >= 0) {
@@ -382,9 +413,12 @@ bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& pr
     };
     if (!open(head, 0, split ? cut : -1) || (split && !open(tail, cut, -1))) return false;
     const auto& g = head.seg.geometry();
-    if (decode && decode->slots &&
-        (!head.experts.fill(head.seg, decode->ranked, decode->slots, decode->head.prompt, err) ||
-         (split && !tail.experts.fill(tail.seg, decode->ranked, decode->slots, decode->tail.prompt, err)))) return false;
+    if (decode && decode->slots) {
+        const auto front = decode->slots - (decode->subset == Subset::Without);
+        const auto back = split && decode->subset != Subset::Only ? decode->slots : 0;
+        if (front && !head.experts.fill(head.seg, decode->ranked, front, decode->head.prompt, err)) return false;
+        if (back && !tail.experts.fill(tail.seg, decode->ranked, back, decode->tail.prompt, err)) return false;
+    }
     auto* host = decode ? decode->host : nullptr;
     const bool loan_trial = host && host->plan.loan;
     const bool borrow = loan_trial && decode->replay;
@@ -466,9 +500,12 @@ bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& pr
         decode->tail.before_decode = tail.seg.expert_storage();
     }
     if (!head.window.init(head.seg, pool, n - 1, err, nullptr, head.cache(), head.refills)) return false;
+    if (decode && decode->probe && !decode->probe->attach(head.window, err)) return false;
     if (split && !tail.window.init(tail.seg, pool, n - 1, err, external ? nullptr : &head.seg.handoff(),
                                    tail.cache(), tail.refills)) return false;
     if (path == Path::Native && !head.window.chain(tail.window, err)) return false;
+    if (host && host->plan.pcie && (!head.window.enable_expert_dma(err) || !tail.window.enable_expert_dma(err)))
+        return false;
     if (swaps && (!head.window.enable_swaps(head.experts.cache, err) || !tail.window.enable_swaps(tail.experts.cache, err)))
         return false;
     auto& projection = external ? tail.window : head.window;
@@ -505,6 +542,8 @@ bool run(const SegmentOptions& base, int64_t cut, const std::vector<int64_t>& pr
         if (head.window.position() != (int64_t) history.size() || (external && tail.window.position() != head.window.position()))
             return fail(err, "wrong committed position");
         if (!capture(head.seg, history, got, err) || (split && !capture(tail.seg, history, got, err))) return false;
+        if (decode && decode->probe && !decode->probe->observe(index, head.seg, head.experts.cache, got,
+                decode->replay ? &ref.at(index) : nullptr, decode->subset, err)) return false;
         if (decode) return decode->observe(path, ref, std::move(got), index, err);
         if (split) return compare_prediction(ref.at(index), got, err);
         ref.push_back(std::move(got));
@@ -581,14 +620,17 @@ void check_windows(const SegmentOptions& base, int64_t cut, const std::vector<in
             for (size_t index = 0; index < ids.size(); ++index) std::printf("%s%d", index ? "," : "", ids[index]);
             std::printf("]");
         };
-        auto differences = [&](const char* event, const DecodeRun& control, const DecodeRun& changed) {
-            std::printf("{\"event\":\"%s\",\"ok\":true,\"cut\":%lld,\"n\":%zu,\"chunk\":512,\"width\":1,\"state_tensors\":%zu,"
-                        "\"vocab\":%zu,\"first_state\":%d,\"difference\":\"%s\",\"first_logits\":%d,\"max_abs\":%.17g,\"greedy_match\":%s",
-                        event, (long long) cut, prompt.size(), ref.front().state.size(), ref.front().logits.size(),
+        auto comparison = [&](const DecodeRun& control, const DecodeRun& changed) {
+            std::printf(",\"first_state\":%d,\"difference\":\"%s\",\"first_logits\":%d,\"max_abs\":%.17g,\"greedy_match\":%s",
                         changed.first_state, changed.difference.c_str(), changed.first_logits, changed.max_abs,
                         control.greedy == changed.greedy ? "true" : "false");
-            predictions("greedy", control.greedy);
             predictions("cached_greedy", changed.greedy);
+        };
+        auto differences = [&](const char* event, const DecodeRun& control, const DecodeRun& changed) {
+            std::printf("{\"event\":\"%s\",\"ok\":true,\"cut\":%lld,\"n\":%zu,\"chunk\":512,\"width\":1,\"state_tensors\":%zu,\"vocab\":%zu",
+                        event, (long long) cut, prompt.size(), ref.front().state.size(), ref.front().logits.size());
+            comparison(control, changed);
+            predictions("greedy", control.greedy);
             control.report("control");
         };
         if (host.swaps) {
@@ -608,35 +650,64 @@ void check_windows(const SegmentOptions& base, int64_t cut, const std::vector<in
             std::puts("}");
             return;
         }
-        if (host.budget || host.loan) {
+        if (host.budget || host.loan || host.pcie) {
             HostReplay trial{host};
             const bool pin = host.loan && host.budget;
-            DecodeRun baseline{ranked, slots, nullptr, &trial, pin};
+            DecodeRun baseline{ranked, host.pcie ? 0 : slots, nullptr, &trial, pin};
             DecodeRun replay{ranked, slots, &baseline.greedy, &trial, pin};
             DecodeRun pinned{ranked, slots, &baseline.greedy, &trial, true};
-            const auto* control = host.loan ? "control" : "mapped";
-            const auto* variant = host.loan ? "loan" : "pageable";
+            const auto* control = host.pcie ? "demand" : host.loan ? "control" : "mapped";
+            const auto* variant = host.pcie ? "cached" : host.loan ? "loan" : "pageable";
+            const auto* event = host.pcie ? "expert_pcie" : host.loan ? "expert_loan" : "expert_ram";
+            const bool compare_pin = !host.loan && !host.pcie;
             execute(Path::External, baseline, control);
             execute(Path::External, replay, variant);
-            if (!host.loan) execute(Path::External, pinned, "pinned");
+            if (compare_pin) execute(Path::External, pinned, "pinned");
             std::printf("{\"event\":\"%s\",\"ok\":true,\"cut\":%lld,\"n\":%zu,\"chunk\":512,\"width\":1,\"state_tensors\":%zu,"
-                        "\"vocab\":%zu,\"budget\":%llu", host.loan ? "expert_loan" : "expert_ram",
+                        "\"vocab\":%zu,\"budget\":%llu", event,
                         (long long) cut, prompt.size(), ref.front().state.size(),
                         ref.front().logits.size(), (unsigned long long) host.budget);
             predictions("greedy", baseline.greedy);
             baseline.report(control);
             replay.report(variant);
-            if (!host.loan) pinned.report("pinned");
+            if (compare_pin) pinned.report("pinned");
             std::puts("}");
             return;
         }
         DecodeRun control{ranked, 0}, whole{ranked, slots * 2, &control.greedy};
         DecodeRun native{ranked, slots, &control.greedy}, cached{ranked, slots, &control.greedy};
+        auto probe = host.parity ? std::make_unique<ExpertParity>() : nullptr;
+        std::optional<DecodeRun> isolated, without;
+        control.probe = whole.probe = probe.get();
         execute(Path::External, control, "uncached");
+        if (probe) {
+            std::string err;
+            if (!probe->select(ranked, err)) throw std::runtime_error(err);
+            auto& single = isolated.emplace(DecodeRun{probe->selected, 1, &control.greedy});
+            single.probe = probe.get();
+            single.subset = Subset::Only;
+            execute(Path::External, single, "isolated");
+            if (single.head.gpu != (int64_t) probe->hits.size() || single.tail.gpu)
+                throw std::runtime_error("isolated dispatch differs from observed hits");
+            auto& rest = without.emplace(DecodeRun{probe->remaining, slots, &control.greedy});
+            rest.probe = probe.get();
+            rest.subset = Subset::Without;
+            execute(Path::External, rest, "without selected expert");
+        }
         execute(Path::Whole, whole, "cached whole");
         execute(Path::Native, native, "cached native");
         execute(Path::External, cached, "cached external");
-        differences("cache_windows", control, whole);
+        differences(probe ? "expert_parity" : "cache_windows", control, whole);
+        if (probe) {
+            std::printf(",\"isolated\":{\"layer\":0");
+            comparison(control, *isolated);
+            isolated->report("dispatch");
+            probe->report();
+            std::printf("},\"without\":{\"layer\":0");
+            comparison(control, *without);
+            without->report("dispatch");
+            std::printf("}");
+        }
         whole.report("whole", false);
         native.report("native");
         cached.report("cached");

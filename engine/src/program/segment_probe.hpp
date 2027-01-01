@@ -21,6 +21,8 @@ struct HostPlan {
     Ranking ranked;
     bool loan = false;
     int swaps = 0;
+    bool parity = false;
+    bool pcie = false;
 };
 
 struct CacheStats {

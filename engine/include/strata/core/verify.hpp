@@ -333,6 +333,13 @@ public:
     /// Before init: linear text segments commit T=1 explicitly and snapshot immediately
     /// after partial commit, before the next append can replace a rejected indexer block.
     void set_segment_commit() { segment_commit_ = true; }
+    struct FirstMoE {
+        const float *input, *weights, *shared, *parts, *output;
+        const int32_t* ids;
+        const uint8_t* q8_1;
+    };
+    using FirstMoEObserver = std::function<bool(const FirstMoE&, cudaStream_t)>;
+    void observe_first_moe(FirstMoEObserver record) { first_moe_ = std::move(record); }
     /// Spec S2 (STRATA_UBTREE): commit the accepted tree path `path[0..n_keep-1]` (GDN + QSA KV/indexer + taps).
     bool commit_tree(const int32_t* path, int n_keep, std::string& err);
     /// R9700 (STRATA_R9700_Q4=1): commit an accepted T<=16 tree path `path[0..n_keep-1]`.
@@ -944,6 +951,7 @@ private:
     float* ple_val_ = nullptr;
     int last_t_ = 0;
     bool segment_commit_ = false;
+    FirstMoEObserver first_moe_;
     int64_t last_pos0_ = 0;
     int32_t last_tokens_[strata::kernels::kVerifyLongT] = {};
     int64_t n_vocab_ = 0;
