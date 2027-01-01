@@ -5,6 +5,17 @@
 // residual into (or read from). It never constructs, points at or calls another segment.
 // A head range (begin == 0) also opens the PLE table and wires it; a range that starts at 1
 // (which no cut can produce) is refused.
+//
+// PROCESS-WIDE STARTUP CONTRACT: one model per process. open() installs (first live segment) or reuses (later
+// segments) the model-wide RoPE configuration, the twelve native arithmetic switches and the expert layout
+// through the same model_startup implementation generate.cpp uses. Every later open must name the same model
+// (pack, dense shards and geometry); a different model is refused with an explicit error instead of silently
+// running with another model's switches. close() releases only this segment's allocations: while any segment
+// is open the installed switches, RoPE and expert layout stay untouched (another segment still needs them), and
+// only the segment that owns the process embedding clears it. The installed state is sticky for the process
+// lifetime (NativeDense caches its defaults at first read); after the last segment closes, opening the same
+// model again reinstalls it, and a different model still needs a new process. check_process_startup() compares
+// the live switches/RoPE/expert layout with the snapshot this segment installed.
 #pragma once
 
 #include <cstdint>
@@ -259,6 +270,14 @@ struct SegmentOptions {
     int64_t max_context = 4096;
     int64_t handoff_rows = 8;         // windows up to T=8 (the first version's limit)
     std::string ple_gguf;              // the PLE table (head ranges only; required when layer_begin == 0)
+    // Explicit PLE I/O (same spellings as generate's --ple-io): "direct", "mmap", "ram" (mmap locked in RAM)
+    // or "anon".  A head range's default is "mmap" with lock off, the P0 configuration P1.1 fixed.
+    std::string ple_io = "mmap";
+    int ple_inflight = 256;            // outstanding reads in direct mode (1..1024)
+    int64_t ple_row_cache = 1 << 20;   // bounded row cache, in rows (0 disables)
+    bool ple_sync_submit = false;      // submit direct reads on the calling thread (no I/O worker)
+    double ple_keepalive_ms = 0;       // direct-mode SSD keep-alive (0 = off), as generate's STRATA_SSD_KEEPALIVE
+    double ple_keepalive_window_s = 60;
     uint64_t session_budget_bytes = UINT64_MAX;
 };
 
@@ -292,6 +311,10 @@ public:
     ExpertStorage expert_storage() const;
     /// Only the open segment containing the final layer owns a projection.
     const strata::core::NativeHead* output_head() const;
+    /// True when the live process-wide startup state (twelve native switches, RoPE scaling, expert layout)
+    /// still equals the snapshot this segment installed; otherwise err names the first difference.  Used by
+    /// check_close after another segment closes, and to detect a state change while segments are shared.
+    bool check_process_startup(std::string& err) const;
 
 private:
     struct Impl;

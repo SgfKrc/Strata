@@ -543,6 +543,9 @@ struct PcieModel {
 /// The adapter's own state.  One per session, reused every layer so the token path allocates nothing (P2.T10).
 struct ForesightSwap;
 
+/// Full share of ExpertDispatch::pcie_num / kPcieShareFull: 256 reads every missed expert over PCIe, 0 none.
+inline constexpr int kPcieShareFull = 256;
+
 struct ExpertDispatch {
     ForesightSwap* fs = nullptr;   ///< Foresight swap space (STRATA_FS_SLOTS; null = off)
     strata::kernels::cpu::ExpertPool* pool = nullptr;

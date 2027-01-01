@@ -442,6 +442,10 @@ bool check_close(LayerSegment& drop, LayerSegment& keep, std::string& err) {
         (keep.layer_begin() == 0 ? (!embed || core::native_embed() != embed) : core::native_embed() != nullptr) ||
         !src->copy_blob(layer, 0, after.data()) || before != after)
         return fail(err, "segment isolation failed after closing layer " + std::to_string(drop.layer_begin()));
+    // The process-wide startup stays installed while a segment survives; closing the other one must not
+    // change a native switch, the RoPE configuration or the expert layout.
+    std::string state_err;
+    if (!keep.check_process_startup(state_err)) return fail(err, "process startup state: " + state_err);
     return true;
 }
 

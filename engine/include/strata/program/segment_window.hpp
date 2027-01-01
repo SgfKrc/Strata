@@ -1,5 +1,10 @@
 // Synchronous linear verification for a single open text segment. The serving
 // driver chains Verifiers directly and has no guard against a second pending run.
+//
+// Process-wide startup: a SegmentWindow shares the model startup installed by its
+// LayerSegment (one model per process: twelve native switches, RoPE scaling and
+// expert layout) and never changes those process-wide defaults. The window owns
+// only its own dispatch, table, swaps, providers and verifier.
 #pragma once
 
 #include "strata/program/segment.hpp"
@@ -17,6 +22,10 @@ public:
     ~SegmentWindow();
     // The segment, pool and optional cache outlive this object. Call on the segment's device.
     // native_input is only for the in-process Verifier::set_next reference.
+    // One-shot: call on a freshly constructed, idle window. On false the object may
+    // hold partially initialized providers_/table_ and is unusable; its caller must
+    // destroy it (RAII order). A retry would need a close/reset first. CUDA provider
+    // initialization goes through model_startup, the same path generate.cpp uses.
     bool init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int64_t pos, std::string& err,
               const HandoffBuffer* native_input = nullptr, const core::ExpertCache* cache = nullptr, int64_t refills = 0);
     const core::ExpertDispatch& dispatch() const { return dispatch_; }
@@ -27,6 +36,9 @@ public:
     };
     bool enable_expert_dma(std::string& err);
     const DmaStats* expert_dma() const;
+    // Probe assertion over a completed run (counts by kind, no tail skip/refusal,
+    // DMA groups agree and the full PCIe share). It is not a production invariant:
+    // the production window only detects dispatch_.failed in verify().
     bool check_dispatch(int64_t windows, std::string& err) const;
     using Swap = core::async_promo::PromoSwap;
     bool enable_swaps(core::ExpertCache& cache, std::string& err);

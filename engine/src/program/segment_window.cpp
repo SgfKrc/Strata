@@ -1,13 +1,10 @@
 // CPU misses use the serving pool's window-invariant native arithmetic.
 #include "strata/program/segment_window.hpp"
+#include "model_startup.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
-#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
-#include "../backends/cuda/runtime.hpp"
-#include "strata/core/nv_defaults.hpp"
-#endif
 
 #include <algorithm>
 #include <array>
@@ -82,16 +79,24 @@ struct SegmentWindow::DmaSource final : core::ExpertSource {
         auto& source = *static_cast<DmaSource*>(context);
         source.sink.publish(source.sink.ctx);
     }
+    /// The DMA fetch contract written by the verifier plan: the PCIe group count is counts[2], every routed
+    /// expert of the layer is either a VRAM group (counts[0]) or one of these PCIe groups at the full share,
+    /// dst2 is staging (0) and ptr2[q] is staging + q * blob bytes.  validate_fetch checks one fetch against
+    /// that contract and the host blobs staged by begin_layer; any difference still fails the dispatch.
+    bool validate_fetch(const uint8_t* const* src, int groups, size_t bytes) const {
+        const auto& plan = *dispatch.plan;
+        if (current < 0 || groups != count || plan.counts[2] != groups ||
+            plan.counts[0] + groups != width || plan.counts[1] != width ||
+            bytes != kernels::cpu::expert_layout().blob_bytes(current)) return false;
+        for (int index = 0; index < groups; ++index)
+            if (src[index] != blobs[index] || plan.dst2[index] || plan.ptr2[index] != plan.staging + index * bytes)
+                return false;
+        return true;
+    }
     static void fetch(void* context, const uint8_t* const* src, int groups, size_t bytes) {
         auto& source = *static_cast<DmaSource*>(context);
-        const auto& plan = *source.dispatch.plan;
         source.sink.fetch(source.sink.ctx, src, groups, bytes);
-        if (source.current < 0 || groups != source.count || plan.counts[2] != groups ||
-            plan.counts[0] + groups != width || plan.counts[1] != width ||
-            bytes != kernels::cpu::expert_layout().blob_bytes(source.current)) return source.reject();
-        for (int index = 0; index < groups; ++index)
-            if (src[index] != source.blobs[index] || plan.dst2[index] || plan.ptr2[index] != plan.staging + index * bytes)
-                return source.reject();
+        if (!source.validate_fetch(src, groups, bytes)) return source.reject();
         source.stats.uploads[source.current - source.seg.layer_begin()] += groups;
         source.stats.bytes += groups * bytes;
     }
@@ -117,21 +122,12 @@ bool SegmentWindow::init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int6
     int device;
     if (cudaGetDevice(&device) != cudaSuccess) { err = "window: no current device"; return false; }
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
-    // Standalone probes have no generate.cpp startup owner. Keep the provider
-    // alive through graph destruction and never change process-wide defaults.
-    int count = 0;
-    cudaDeviceProp card{};
-    if (cudaGetDeviceCount(&count) != cudaSuccess || cudaGetDeviceProperties(&card, device) != cudaSuccess) {
-        err = "window: cannot query CUDA devices";
-        return false;
-    }
-    const auto start = cuda_provider::read_startup();
-    const auto defaults = count == 1 ? core::nv_default_env(card.major, card.minor, qwen_defaults_026(),
-        card.totalGlobalMem, CUDART_VERSION, core::sm75_tensor_core_card(card.name), card.multiProcessorCount)
-        : cuda_provider::DefaultsTable{};
+    // Standalone probes have no generate.cpp startup owner. The shared model startup
+    // initializes the provider with the same policy/defaults as generate.cpp, keeps the
+    // provider alive through graph destruction and never changes process-wide defaults.
     providers_ = std::make_unique<cuda_provider::DeviceProviders>();
-    if (!providers_->initialize(count, count == 1, start, cuda_provider::read_expert_defaults(start, defaults), CUDART_VERSION)) {
-        err = "window: CUDA provider initialization failed";
+    if (!startup::initialize_standalone_providers(*providers_, device, err)) {
+        err = "window: " + err;
         return false;
     }
     ver_.bind_providers(*providers_);
@@ -209,7 +205,7 @@ bool SegmentWindow::enable_expert_dma(std::string& err) {
     ver_.set_always_publish(true);
     ver_.set_no_pcie_share(false);
     ver_.set_pcie_mode(0);
-    dispatch_.pcie_num = 256;
+    dispatch_.pcie_num = core::kPcieShareFull;
     dispatch_.src = source.get();
     plan->ctx = source.get();
     plan->publish = DmaSource::publish;
@@ -221,6 +217,9 @@ bool SegmentWindow::enable_expert_dma(std::string& err) {
 const SegmentWindow::DmaStats* SegmentWindow::expert_dma() const { return dma_ ? &dma_->stats : nullptr; }
 
 bool SegmentWindow::check_dispatch(int64_t windows, std::string& err) const {
+    // Probe assertion over a completed run, not a production invariant: the production window only detects
+    // dispatch_.failed in verify().  The checks below pin the counts, no tail skip/refusal, DMA uploads and the
+    // full PCIe share.
     if (!seg_ || !idle() || windows < 0) {
         err = "window: dispatch check requires a completed run";
         return false;
@@ -231,7 +230,7 @@ bool SegmentWindow::check_dispatch(int64_t windows, std::string& err) const {
         counts.cache_hits + counts.pcie_experts + counts.multi_entries != counts.experts ||
         counts.multi_entries != counts.cache_refused || counts.multi_entries != counts.multi_misses ||
         counts.offload_entries != counts.pcie_experts || counts.tail_skipped || counts.fetch_admit || counts.fetch_admitted ||
-        (!counts.cache_base && counts.cache_hits) || (dma_ ? (counts.pcie_num != 256 || counts.multi_entries) :
+        (!counts.cache_base && counts.cache_hits) || (dma_ ? (counts.pcie_num != core::kPcieShareFull || counts.multi_entries) :
         (counts.pcie_num || counts.pcie_experts))) {
         err = "inconsistent window dispatch";
         return false;
@@ -249,7 +248,7 @@ bool SegmentWindow::enable_swaps(core::ExpertCache& cache, std::string& err) {
 #endif
     if (!seg_ || !cursor_.idle() || adaptive_ || next_ || native_input_ || !cache.valid() || cache.sealed() ||
         cache.device_slot(0) != dispatch_.cache_base || seg_->expert_storage().resident_bytes ||
-        !dispatch_.plan || dispatch_.pcie_num != (dma_ ? 256 : 0) || dispatch_.fetch_admit || dispatch_.experts) {
+        !dispatch_.plan || dispatch_.pcie_num != (dma_ ? core::kPcieShareFull : 0) || dispatch_.fetch_admit || dispatch_.experts) {
         err = "window: swaps need a fresh standalone cache with file-backed misses";
         return false;
     }

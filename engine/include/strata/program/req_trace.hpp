@@ -1,10 +1,17 @@
 // include/strata/program/req_trace.hpp - K-Strata P1.1: per-request and per-window diagnostic trace.
 //
-// Opt-in with STRATA_REQ_TRACE=<path> (append; "1" = stderr).  One JSON line per record: trace_open,
-// req_begin, decode_begin, window, req_end.  Every record carries the run id, pid and a wall-clock t_ms, so
-// several processes that share one file stay distinguishable.  A counter is a delta since the request's
-// previous sample; req_end reports both the whole-request and the decode-only OS deltas.  When the variable
-// is unset nothing is opened and no sample is taken.
+// Opt-in with STRATA_REQ_TRACE=<path> (append; "1" = stderr), read through RuntimeConfig.  One JSON line per
+// record: trace_open, req_begin, decode_begin, window, req_end.  Every record carries the run id, pid and a
+// wall-clock t_ms, so several processes that share one file stay distinguishable.  A counter is a delta since
+// the request's previous sample; req_end reports both the whole-request and the decode-only OS deltas.  When
+// the variable is unset nothing is opened and no OS sample is taken.
+//
+// One explicit ReqTrace object belongs to the serving driver (not a process singleton) and is used by one
+// request at a time: request_start opens the request, decode_start starts the decode baseline, window emits
+// one record per decode window and request_end closes it.  The wait/pool/host/commit/hits/misses/pcie
+// arguments of decode_start are ONLY the baselines the first window subtracts (decode_begin does not output
+// them); they assume a single active request per object, as the serve loop has.  OS counters are sampled only
+// when tracing is enabled and a record is actually about to be written.
 //
 // The OS counters are process-wide, not per thread: page_faults is PageFaultCount on Windows (soft AND hard
 // faults) or the major-fault field on Linux; read_bytes is the process's read transfer (cached and device).
@@ -17,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include "strata/program/runtime_config.hpp"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -79,18 +87,22 @@ inline OsTraceSample os_trace_sample() {
 
 class ReqTrace {
 public:
-    static ReqTrace& get() {
-        static ReqTrace t;
-        return t;
+    ReqTrace() = default;
+    ~ReqTrace() {
+        if (own_file_ && f_ != nullptr) std::fclose(f_);
+        f_ = nullptr;
     }
+    ReqTrace(const ReqTrace&) = delete;
+    ReqTrace& operator=(const ReqTrace&) = delete;
 
     bool on() {
         if (!init_) {
             init_ = true;
-            const char* p = std::getenv("STRATA_REQ_TRACE");
+            const char* p = RuntimeConfig::value("STRATA_REQ_TRACE");
             if (p != nullptr && p[0] != '\0') {
                 f_ = std::strcmp(p, "1") == 0 ? stderr : std::fopen(p, "a");
                 if (f_ == nullptr) std::fprintf(stderr, "strata: STRATA_REQ_TRACE: cannot open %s\n", p);
+                else own_file_ = f_ != stderr;
             }
             if (f_ != nullptr) {
                 pid_ = (long long) current_pid();
@@ -108,7 +120,6 @@ public:
         ++req_;
         win_ = 0;
         prompt_tokens_ = prompt_tokens;
-        max_new_ = max_new;
         first_pos_ = -1;
         os_begin_ = os_trace_sample();
         os_dec_ = os_begin_;
@@ -196,6 +207,7 @@ private:
 #endif
     }
     std::FILE* f_ = nullptr;
+    bool own_file_ = false;
     bool init_ = false;
     bool started_ = false;
     int64_t req_ = 0;
@@ -203,7 +215,6 @@ private:
     long long pid_ = 0;
     std::string run_;
     int64_t prompt_tokens_ = 0;
-    int64_t max_new_ = 0;
     int64_t first_pos_ = -1;
     double wait_ = 0, pool_ = 0, host_ = 0, commit_ = 0;
     int64_t hits_ = 0, misses_ = 0, pcie_ = 0;

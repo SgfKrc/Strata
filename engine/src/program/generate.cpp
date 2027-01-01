@@ -270,6 +270,7 @@ using DraftReady = DraftControl::Readiness;
 #include "strata/core/rtx30_serving_policy.hpp"
 #endif  // STRATA_RTX30_CUDA
 #include "strata/program/req_trace.hpp"
+#include "model_startup.hpp"
 // REVIEW-NV M3: the engine's main card takes the #8211 drafting / batching defaults (a CUDA card of the strata/core/nv8211.hpp table).  Set once at
 // start; false on HIP, Metal and SYCL, which keep the 0.1.75.1 defaults (STRATA_SUFFIX_SHADOW, STRATA_BATCH_WIDE_DF2, STRATA_BATCH_ASYNC_COMMIT,
 // STRATA_SOLO_DF2_DEFER, the pipelined-groups MTP rows and the suffix index; each switch still wins in both directions).
@@ -5164,10 +5165,13 @@ int main(int argc, char** argv) {
     // loaded and only when the loaded set has K-quant experts (strata::core::nv_kq_line_wanted), so a model without them says nothing untrue
     bool kq_line_pending = false, kq_line_fused = false;
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
-    const auto cuda_start = strata::cuda_provider::read_startup();
-    if (cuda_start.malformed) {
-        std::fprintf(stderr, "strata: invalid STRATA_EXP_MODE, expected an integer from 0 through 8\n");
-        return 2;
+    strata::cuda_provider::StartupPolicy cuda_start;
+    {
+        std::string provider_err;
+        if (!strata::program::startup::read_provider_startup(cuda_start, provider_err)) {
+            std::fprintf(stderr, "strata: %s\n", provider_err.c_str());
+            return 2;
+        }
     }
     strata::cuda_provider::DeviceProviders cuda_providers;
     strata::cuda_provider::ExpertDefaults cuda_experts;
@@ -5212,7 +5216,7 @@ int main(int argc, char** argv) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION)
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
                 cuda_experts = strata::cuda_provider::read_expert_defaults(cuda_start,
-                    strata::core::nv_default_env(m0, n0, strata::qwen_defaults_026(), main_vram, CUDART_VERSION, main_sm75_tc, main_sms));
+                    strata::program::startup::provider_defaults(m0, n0, main_vram, main_sm75_tc, main_sms));
 #endif
                 strata::core::apply_nv_defaults(m0, n0, main_vram, CUDART_VERSION, main_sm75_tc, main_sms);
 #else
@@ -5253,7 +5257,9 @@ int main(int argc, char** argv) {
             // reads the device properties for the first time inside a graph capture
             for (int d = 0; d < nd; ++d) (void) strata::nv8211_device(d);
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
-            if (!cuda_providers.initialize(nd, same, cuda_start, cuda_experts, CUDART_VERSION)) {
+            std::string provider_err;
+            if (!strata::program::startup::initialize_device_providers(cuda_providers, nd, same, cuda_start,
+                                                                        cuda_experts, provider_err)) {
                 std::fprintf(stderr, "strata: CUDA provider configuration unavailable\n");
                 return 2;
             }
@@ -6283,13 +6289,10 @@ int main(int argc, char** argv) {
     // resolved after the model file has had its say, right before session_init.
     strata::kernels::RopeScaling rope_cfg;   // type filled here; the rest at the resolution below
     {
-        using RST = strata::kernels::RopeScalingType;
         // an absent --rope-scaling (the empty default) leaves the type to the model file's rope keys,
         // resolved below; anything present must be one of the three names
-        if (o.rope_scaling == "none") rope_cfg.type = RST::None;
-        else if (o.rope_scaling == "linear") rope_cfg.type = RST::Linear;
-        else if (o.rope_scaling == "yarn") rope_cfg.type = RST::YaRN;
-        else if (!o.rope_scaling.empty()) {
+        if (!o.rope_scaling.empty() &&
+            !strata::program::startup::parse_rope_scaling_type(o.rope_scaling, rope_cfg.type)) {
             std::fprintf(stderr, "strata generate: --rope-scaling must be none, linear or yarn (got '%s')\n",
                          o.rope_scaling.c_str());
             return 2;
@@ -6789,6 +6792,7 @@ int main(int argc, char** argv) {
     strata::core::ModelGeometry g = strata::core::kCompiledGeometry;
     strata::kernels::PleConsts ple_consts_run = strata::kernels::ple_artifact_consts();   // the model file's PLE hash constants when it has them
     int64_t K = g.n_expert_used;
+    strata::program::startup::ModelStartupFile model_file;
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
     // and `session_init` below builds the rope table from it and captures the kernels reading its constants
     // (rope_scaling.hpp); the only hard constraint is "set before that", and dying on a bad rope key beats
@@ -6796,55 +6800,18 @@ int main(int argc, char** argv) {
     // the struct defaults.  The empty --rope-scaling and the 0 --rope-scale mean the flag is absent, so the
     // model file decides; an explicit value - `none` and `1` included, the opt-outs - wins over the model file.
     {
-        // The model file's rope keys (llama.cpp's names under the arch prefix), when it carries any - the
-        // artifact today ships none, so this is a no-op defaults channel for future fine-tunes.
-        std::string gguf_rope_type;
-        double gguf_rope_base = 0, gguf_rope_factor = 0, gguf_rope_orig_ctx = 0, gguf_ctx_train = 0;
         if (!o.native_preset.empty()) {
-            // The geometry is the model file's (core::geometry_from_gguf: every "<arch>.*" shape key), checked
-            // against the shapes this engine's kernels are built for.  The expert count and top-k are run-time
-            // sizes: a pruned variant (GSQ-RCO Coder) ships fewer experts than the canonical 512x10.
+            // Geometry, the model file's rope keys and its PLE hash constants: one metadata read shared with
+            // LayerSegment::open (model_startup).
             try {
-                strata::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
                 std::string gerr;
-                if (!strata::core::geometry_from_gguf(model_gguf, g, K, gerr)) {
+                if (!strata::program::startup::read_model_startup(o.native_shards, model_file, gerr)) {
                     std::fprintf(stderr, "strata generate: %s\n", gerr.c_str());
                     return 1;
                 }
-                const std::string mismatch = strata::core::compiled_geometry_mismatch(g);
-                if (!mismatch.empty()) {
-                    std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
-                    return 1;
-                }
-                const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
-                if (const strata::MetaValue* v = model_gguf.get(p + "rope.freq_base")) gguf_rope_base = v->num();
-                if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.type")) gguf_rope_type = v->s;
-                if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.factor")) gguf_rope_factor = v->num();
-                if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.original_context_length"))
-                    gguf_rope_orig_ctx = v->num();
-                // the file's own trained context (llama.cpp's n_ctx_train, and its n_ctx_orig_yarn when the file names
-                // no original_context_length): Qwen4 ships 1048576 here, so the compiled 262144 must not stand in for it
-                if (const strata::MetaValue* v = model_gguf.get(p + "context_length")) gguf_ctx_train = v->num();
-                // The PLE hash constants (multipliers, head sizes, head offsets) when the file carries them; the artifact's
-                // own values stay the default for a file that does not.
-                {
-                    auto arr = [&](const char* k, std::vector<uint64_t>& out) {
-                        const strata::MetaValue* v = model_gguf.get(p + k);
-                        if (v == nullptr || v->type != strata::MetaType::ARRAY) return false;
-                        for (const strata::MetaValue& e : v->items) out.push_back(e.u);
-                        return true;
-                    };
-                    std::vector<uint64_t> pm, pv, po;
-                    const bool a1 = arr("ple.layer_multipliers", pm), a2 = arr("ple.head_vocab_sizes", pv), a3 = arr("ple.head_offsets", po);
-                    if (a1 || a2 || a3) {
-                        std::string perr;
-                        if (!(a1 && a2 && a3) || !strata::kernels::ple_consts_from_arrays(pm, pv, po, 0, ple_consts_run, perr)) {
-                            std::fprintf(stderr, "strata generate: %s: the PLE hash constants in the model file are not usable: %s\n",
-                                         o.native_preset.c_str(), (a1 && a2 && a3) ? perr.c_str() : "one of the three arrays is missing");
-                            return 1;
-                        }
-                    }
-                }
+                g = model_file.geometry;
+                K = g.n_expert_used;
+                ple_consts_run = model_file.ple_consts;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "strata generate: reading the model's geometry from %s: %s\n",
                              o.native_preset.c_str(), e.what());
@@ -6852,43 +6819,37 @@ int main(int argc, char** argv) {
             }
         }
         using RST = strata::kernels::RopeScalingType;
-        if (!o.rope_scaling.empty()) {
-            // the early validation pinned the spelling; `none` here is the CLI opting OUT of the model file's keys
-            if (o.rope_scaling == "linear") rope_cfg.type = RST::Linear;
-            else if (o.rope_scaling == "yarn") rope_cfg.type = RST::YaRN;
-            else rope_cfg.type = RST::None;
-        } else if (!gguf_rope_type.empty()) {
-            if (gguf_rope_type == "linear") rope_cfg.type = RST::Linear;
-            else if (gguf_rope_type == "yarn") rope_cfg.type = RST::YaRN;
-            else if (gguf_rope_type != "none") {
-                std::fprintf(stderr, "strata generate: %s carries rope.scaling.type '%s' - none, linear or yarn only\n",
-                             o.native_preset.c_str(), gguf_rope_type.c_str());
-                return 2;
-            }
+        // Precedence (CLI over the model file over the struct defaults) is model_startup's single rule.
+        strata::program::startup::RopeCli rope_cli;
+        rope_cli.scaling = o.rope_scaling;
+        rope_cli.scale = o.rope_scale;
+        rope_cli.freq_base = o.rope_freq_base;
+        rope_cli.freq_scale = o.rope_freq_scale;
+        rope_cli.yarn_orig_ctx = o.yarn_orig_ctx;
+        rope_cli.yarn_ext_factor = o.yarn_ext_factor;
+        rope_cli.yarn_attn_factor = o.yarn_attn_factor;
+        rope_cli.yarn_beta_fast = o.yarn_beta_fast;
+        rope_cli.yarn_beta_slow = o.yarn_beta_slow;
+        double trained = 0;
+        std::string rope_err;
+        const auto rope_res = strata::program::startup::resolve_rope_scaling(
+            model_file.rope, rope_cli, rope_cfg, rope_err, &trained);
+        if (rope_res == strata::program::startup::RopeResolve::UnknownFileType) {
+            std::fprintf(stderr, "strata generate: %s carries rope.scaling.type '%s' - none, linear or yarn only\n",
+                         o.native_preset.c_str(), rope_err.c_str());
+            return 2;
         }
-        if (o.rope_scale > 0) rope_cfg.factor = o.rope_scale;            // an explicit factor, 1 included
-        else if (gguf_rope_factor > 1.0) rope_cfg.factor = gguf_rope_factor;
-        if (o.rope_freq_base > 0) rope_cfg.freq_base = o.rope_freq_base;
-        else if (gguf_rope_base > 1.0) rope_cfg.freq_base = gguf_rope_base;
-        if (o.yarn_orig_ctx > 0) rope_cfg.orig_ctx = o.yarn_orig_ctx;
-        else if (gguf_rope_orig_ctx >= 1) rope_cfg.orig_ctx = gguf_rope_orig_ctx;
-        else if (gguf_ctx_train >= 1) rope_cfg.orig_ctx = gguf_ctx_train;
-        rope_cfg.freq_scale_in = o.rope_freq_scale;
-        rope_cfg.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor
-                                                     : (rope_cfg.type == RST::YaRN ? 1.0 : 0.0);
-        rope_cfg.attn_factor = o.yarn_attn_factor;
-        rope_cfg.beta_fast = o.yarn_beta_fast;
-        rope_cfg.beta_slow = o.yarn_beta_slow;
+        if (rope_res == strata::program::startup::RopeResolve::InvalidConfig) {
+            std::fprintf(stderr, "strata generate: invalid rope scaling configuration: %s (type %s, factor %g, "
+                                 "freq_scale %g, base %g, original context %g)\n",
+                         rope_err.c_str(),
+                         rope_cfg.type == RST::YaRN ? "yarn" : rope_cfg.type == RST::Linear ? "linear" : "none",
+                         rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.freq_base, rope_cfg.orig_ctx);
+            return 2;
+        }
         if (rope_cfg.type == RST::None) {
-            // none is the trained rotation, exactly: the scaling knobs are inert (the table builder and
-            // `kernel_args` ignore them), and resetting them keeps the logged/queried config honest.  Only the
-            // frequency base survives - it is the rotation itself, not a scaling knob.
             const bool knobs = o.rope_scale > 1.0 || o.rope_freq_scale > 0 || o.yarn_ext_factor > 0 ||
                                o.yarn_attn_factor != 1.0;
-            const double base = rope_cfg.freq_base;
-            const double trained = rope_cfg.orig_ctx;   // the model's (or --yarn-orig-ctx), before the reset
-            rope_cfg = strata::kernels::RopeScaling{};
-            rope_cfg.freq_base = base;
             if (knobs)
                 std::fprintf(stderr, "strata generate: note: no rope scaling is active (none), so --rope-scale, "
                                      "--rope-freq-scale and the --yarn-* knobs have no effect\n");
@@ -6900,16 +6861,6 @@ int main(int argc, char** argv) {
                                      "never saw, and it can lose track there. To extend the context: --rope-scaling yarn "
                                      "--rope-scale %.3g (what setup writes above %.0f)\n",
                              (long long) o.max_context, trained, (double) o.max_context / trained, trained);
-        }
-        // THE RESOLVED CONFIG IS VALIDATED AS A WHOLE, with the one rule every rotation site also applies
-        // (rope_scaling.hpp): the CLI ranges above cannot see a model-file value, nor a combination such as a
-        // --rope-freq-scale that turns the resolved factor non-finite.
-        if (const char* why = strata::kernels::rope_scaling_invalid(rope_cfg)) {
-            std::fprintf(stderr, "strata generate: invalid rope scaling configuration: %s (type %s, factor %g, "
-                                 "freq_scale %g, base %g, original context %g)\n",
-                         why, rope_cfg.type == RST::YaRN ? "yarn" : rope_cfg.type == RST::Linear ? "linear" : "none",
-                         rope_cfg.factor, rope_cfg.freq_scale(), rope_cfg.freq_base, rope_cfg.orig_ctx);
-            return 2;
         }
         strata::kernels::rope_scaling_set(rope_cfg);
         if (rope_cfg.type != RST::None) {
@@ -6958,12 +6909,12 @@ int main(int argc, char** argv) {
 #endif
         {
             const auto embed_t0 = std::chrono::steady_clock::now();
-            if (!native_embed.load(o.embd_gguf.empty() ? o.native_shards : std::vector<std::string>{o.embd_gguf}, g.n_embd,
-                                   g.n_vocab, err)) {
+            const std::vector<std::string> embed_shards =
+                o.embd_gguf.empty() ? o.native_shards : std::vector<std::string>{o.embd_gguf};
+            if (!strata::program::startup::load_native_embed(embed_shards, g, native_embed, err)) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
-            strata::core::set_native_embed(&native_embed);
             std::fprintf(stderr, "strata generate: native pack: %s experts (largest blob %.2f MB), token embedding "
                                  "%s %s (%.0f MiB, %.1f s)\n",
                          o.pack.c_str(), (double) strata::kernels::cpu::expert_layout().max_blob / 1e6,
@@ -7044,8 +6995,21 @@ int main(int argc, char** argv) {
                        : strata::program::stage_reserve::kDrafterMib;
     // Publish native RoPE / QSA indexer flags before split_walk's early session_bytes() calls so
     // STRATA_ROPE_TABLE_SKIP=1 estimates agree with the actual session allocation.
-    strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
-    strata::kernels::native_rope_set_enabled(o.native_rope);
+    strata::program::startup::NativeSwitchOptions native_switches;
+    native_switches.rope = o.native_rope;
+    native_switches.qsa_indexer = o.native_qsa_indexer;
+    native_switches.qsa = o.native_qsa;
+    native_switches.router = o.native_router;
+    native_switches.gdn = o.native_gdn;
+    native_switches.moe_combine = o.native_moe_combine;
+    native_switches.gr_native_mmvf = o.gr_native_mmvf;
+    native_switches.ple_native_bf16 = o.native_bf16_extra;
+    native_switches.ple_native_postops = o.native_ple_postops;
+    native_switches.shared_expert_native_bf16 = o.native_bf16_extra;
+    native_switches.layer_fused_gr = o.gr_native_mmvf && !o.no_fused_gr && !o.gpu_stages && o.dump_layers.empty() &&
+                                     o.dump_halves.empty() && !o.stage_timing;
+    native_switches.layer_native_bf16 = o.native_bf16;
+    strata::program::startup::publish_shape_switches(native_switches);
     if (multi_gpu && split_auto && !trim_user_asked && !split_devs.empty() && ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr &&
         !(::strata::program::RuntimeConfig::value("STRATA_STAGE_TRIM") != nullptr && std::string(::strata::program::RuntimeConfig::value("STRATA_STAGE_TRIM")) == "0") &&
         ::strata::program::RuntimeConfig::value("STRATA_SPLIT_EARLY_OFF") == nullptr && spill_discrete_gpu()) {
@@ -7320,23 +7284,14 @@ int main(int argc, char** argv) {
     const bool later_trim = stage_trim || (walk_trim && !split_auto && !split_at.empty());
 
     strata::kernels::gr_set_fp32_activations(o.gr_fp32_activations);
-    strata::kernels::gr_set_native_mmvf(o.gr_native_mmvf);
+    strata::program::startup::publish_arithmetic_switches(native_switches);
     // Plan v0.3 P3: the fused hyper-connection read rides the native (FP32-activation) contract; the per-stage
     // and dump measurements need the unfused layout of R, so they keep the old kernels.
     strata::core::layer_set_fast_attn(!o.no_fast_attn);
     strata::core::layer_set_publish_kernel(!o.no_publish_kernel);
     strata::core::layer_set_fused_gdn(!o.no_fused_gdn);
     strata::core::layer_set_fast_select(!o.no_fast_select);
-    strata::core::layer_set_fused_gr(o.gr_native_mmvf && !o.no_fused_gr && !o.gpu_stages && o.dump_layers.empty() &&
-                                     o.dump_halves.empty() && !o.stage_timing);
-    strata::core::layer_set_native_bf16(o.native_bf16);
     strata::core::layer_set_native_flash_attn_short(o.native_flash_attn_short);
-    strata::kernels::ple_set_native_bf16(o.native_bf16_extra);
-    strata::kernels::shared_expert_set_native_bf16(o.native_bf16_extra);
-    strata::kernels::native_moe_combine_set_enabled(o.native_moe_combine);
-    strata::kernels::native_gdn_set_enabled(o.native_gdn);
-    strata::kernels::native_router_set_enabled(o.native_router);
-    strata::kernels::native_qsa_set_enabled(o.native_qsa);
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     int32_t* d_mrope = nullptr;
@@ -7354,7 +7309,6 @@ int main(int argc, char** argv) {
         }
         strata::kernels::mrope_table_set(d_mrope);
     }
-    strata::kernels::ple_set_native_postops(o.native_ple_postops);
     // before session_init: every graph captured from here on has the vector's kernels where it applies
     std::string cvec_summary = "0";
     uint64_t cvec_digest = 0;   // a session file is bound to the loaded vector (0: none)
@@ -7589,56 +7543,15 @@ int main(int argc, char** argv) {
     // the six layer-1 weights the PLE reads, from CUDA0's table (again after a trimmed split reloads it)
     alignas(16) static uint8_t metal_ple_marker[16] = {};
     auto wire_ple = [&](const strata::core::WeightTable& t) -> bool {
-        const strata::core::WeightRef* wk = t.find("blk.1.ple_key.weight");
-        const strata::core::WeightRef* wv = t.find("blk.1.ple_value.weight");
-        const strata::core::WeightRef* wnk = t.find("blk.1.ple_norm_key.weight");
-        const strata::core::WeightRef* wnq = t.find("blk.1.ple_norm_query.weight");
-        const strata::core::WeightRef* wnc = t.find("blk.1.ple_norm_conv.weight");
-        const strata::core::WeightRef* wc = t.find("blk.1.ple_conv1d.weight");
-        if (!wk || !wv || !wnk || !wnq || !wnc || !wc) {
-            std::fprintf(stderr, "strata generate: the pack has no blk.1.ple_* tensors, so the PLE cannot be "
-                                 "wired - and running without it is a DIFFERENT MODEL (LEDGER L123)\n");
-            return false;
-        }
-        // `ple_key` is S2 and the loader has already widened its scales to f32, so the two planes are located
-        // by the sizes the `WeightRef` records rather than re-derived - the same rule `plane_ptrs` follows.
-        if (!wk->quantized()) {
-            // plan v0.3 P6: the IQ model files' BF16 key (the pack's extra.bin, raw BF16)
-            ss.ple.w.key_bf16 = (const uint16_t*) wk->data;
-        } else if (wk->data != nullptr) {
-            ss.ple.w.key_codes = (const uint8_t*) wk->data;
-            ss.ple.w.key_scales = (const float*) ((const uint8_t*) wk->data + wk->codes_bytes);
-        }
-        if (o.native_ple_key && wk->quantized()) {
-            if (!wk->native_data || (wk->native_type != 42 && wk->native_type != 18 && wk->native_type != 23 &&
-                                     wk->native_type != 8) || !wk->native_q8_1) {
-                std::fprintf(stderr, "strata generate: native PLE key is absent or incompatible\n");
-                return false;
-            }
-            ss.ple.w.key_native_data = wk->native_data;
-            ss.ple.w.key_native_type = wk->native_type;
-            ss.ple.w.key_native_q8_1 = wk->native_q8_1;
-        }
-        ss.ple.w.value_bf16 = (const uint16_t*) wv->data;
-        ss.ple.w.norm_key = (const float*) wnk->data;
-        ss.ple.w.norm_query = (const float*) wnq->data;
-        ss.ple.w.norm_conv = (const float*) wnc->data;
-        // The conv1d kernel reads F16, so this cast is a claim about the pack's storage.  A checkpoint that keeps
-        // the tensor F32 (Q8_0, UD-Q4_K_XL) would hand the kernel the low halves of the f32 words - not an error,
-        // a plausible wrong layer-1 routing.  tools/iq_pack.py narrows it (index kind 3); a pack that did not is
-        // refused here (#255, gopinath87607).  F16 is index kind 5 or 3 (F16InF32) in a native pack and kind 0
-        // (verbatim 2-byte F16) in the canonical Q2_0 pack; BF16 (kind 4) has the same size and is not F16.
-        const bool f16 = wc->kind == strata::core::WeightKind::F16InF32 ||
-                         (wc->kind == strata::core::WeightKind::Verbatim && wc->code_bits == 0);
-        if (!f16 || wc->bytes != (uint64_t) wc->elements * 2) {
-            std::fprintf(stderr, "strata generate: blk.1.ple_conv1d.weight is not stored as F16 (pack index kind %d, "
-                                 "%llu B for %lld values); the PLE conv1d kernel reads F16 - repack with "
-                                 "tools/iq_pack.py\n",
-                         (int) wc->kind, (unsigned long long) wc->bytes, (long long) wc->elements);
-            return false;
-        }
-        ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        return true;
+        strata::program::startup::PleSessionOptions po;
+        po.native_ple_key = o.native_ple_key;
+        std::string werr;
+        if (strata::program::startup::wire_ple_weights(t, ss, po, werr)) return true;
+        if (werr.rfind("the pack has no blk.1.ple_*", 0) == 0)
+            std::fprintf(stderr, "strata generate: %s - and running without it is a DIFFERENT MODEL (LEDGER L123)\n", werr.c_str());
+        else
+            std::fprintf(stderr, "strata generate: %s\n", werr.c_str());
+        return false;
     };
     strata::kernels::PleTable ple_table;
     bool ple_lock_by_policy = false;   // the table was locked in RAM by the residency policy (not by --ple-io ram): #4518 may give the lock back
@@ -7647,13 +7560,10 @@ int main(int argc, char** argv) {
     float* ple_scratch = nullptr;
     if (!o.ple_gguf.empty()) {
         strata::kernels::PleIoOptions pio;
-        if (o.ple_io == "mmap" || o.ple_io == "ram")
-            pio.mode = strata::kernels::PleIo::Mmap;
-        else if (o.ple_io == "anon")
-            pio.mode = strata::kernels::PleIo::Anon;
-        else
-            pio.mode = strata::kernels::PleIo::Direct;
-        pio.lock = o.ple_io == "ram";
+        if (!strata::program::startup::ple_io_mode(o.ple_io, pio, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 2;
+        }
         const auto tpl = Clock::now();
         pio.max_inflight = (uint32_t) o.ple_inflight;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -7679,7 +7589,7 @@ int main(int argc, char** argv) {
             pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
             if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
         }
-        if (!ple_table.open(o.ple_gguf, err, pio)) {
+        if (!strata::program::startup::open_ple_table(ple_table, o.ple_gguf, pio, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -7784,7 +7694,7 @@ int main(int argc, char** argv) {
                     pio.lock = false;
                     pio.keepalive_ms = 0;
                     std::string ram_err;
-                    if (ple_table.open(o.ple_gguf, ram_err, pio)) {
+                    if (strata::program::startup::open_ple_table(ple_table, o.ple_gguf, pio, ram_err)) {
                         ple_auto_ram = true;
                         ple_lock_by_policy = ple_table.locked();
                         std::fprintf(stderr, "strata generate: --ple-io mmap (unlocked) chosen for 60 GiB host under STRATA_RDNA23=1 "
@@ -7795,7 +7705,7 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata generate: unlocked mmap PLE table failed (%s); keeping direct reads\n",
                                      ram_err.c_str());
                         pio = direct_pio;
-                        if (!ple_table.open(o.ple_gguf, err, pio)) {
+                        if (!strata::program::startup::open_ple_table(ple_table, o.ple_gguf, pio, err)) {
                             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                             return 1;
                         }
@@ -7807,7 +7717,7 @@ int main(int argc, char** argv) {
                 pio.lock = !halo_ple_unlocked_mmap;
                 pio.keepalive_ms = 0;
                 std::string ram_err;
-                if (ple_table.open(o.ple_gguf, ram_err, pio)) {
+                if (strata::program::startup::open_ple_table(ple_table, o.ple_gguf, pio, ram_err)) {
                     ple_auto_ram = true;
                     ple_lock_by_policy = ple_table.locked();
                     std::fprintf(stderr, "strata generate: --ple-io %s chosen by the residency policy (the table is "
@@ -7821,7 +7731,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: resident PLE table failed (%s); keeping direct reads\n",
                                  ram_err.c_str());
                     pio = direct_pio;
-                    if (!ple_table.open(o.ple_gguf, err, pio)) {
+                    if (!strata::program::startup::open_ple_table(ple_table, o.ple_gguf, pio, err)) {
                         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                         return 1;
                     }
@@ -7850,7 +7760,7 @@ int main(int argc, char** argv) {
                     ple_table.close();
                     pio.mode = strata::kernels::PleIo::Mmap;
                     pio.keepalive_ms = 0;
-                    if (!ple_table.open(o.ple_gguf, err, pio)) {
+                    if (!strata::program::startup::open_ple_table(ple_table, o.ple_gguf, pio, err)) {
                         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                         return 1;
                     }
@@ -7915,26 +7825,19 @@ int main(int argc, char** argv) {
             ss.ple.w.norm_query = f32;
             ss.ple.w.norm_conv = f32;
             ss.ple.w.conv1d_f16 = u16;
-        } else
-#endif
-        if (!wire_ple(wt)) return 1;
-        ss.ple.consts = ple_consts_run;
-        for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {   // the hash may only reach rows the table has
-            if (ple_consts_run.offset[h] + ple_consts_run.vocab[h] > ple_table.rows()) {
-                std::fprintf(stderr, "strata generate: PLE head %d reaches row %llu but the table has %llu rows (the model file's hash constants do not fit its PLE table)\n",
-                             h, (unsigned long long) (ple_consts_run.offset[h] + ple_consts_run.vocab[h]), (unsigned long long) ple_table.rows());
-                return 1;
+            ss.ple.consts = ple_consts_run;
+            for (int h = 0; h < strata::kernels::PLE_N_HEADS; ++h) {   // the hash may only reach rows the table has
+                if (ple_consts_run.offset[h] + ple_consts_run.vocab[h] > ple_table.rows()) {
+                    std::fprintf(stderr, "strata generate: PLE head %d reaches row %llu but the table has %llu rows (the model file's hash constants do not fit its PLE table)\n",
+                                 h, (unsigned long long) (ple_consts_run.offset[h] + ple_consts_run.vocab[h]), (unsigned long long) ple_table.rows());
+                    return 1;
+                }
             }
-        }
-        if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
-        ss.ple.table = &ple_table;
-        ss.ple.token = &ss.ple_token;
-        ss.ple.prev = ss.ple_prev;
-        // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
-        // now allocated after the layer-split search (see the carve), and the wiring lands there
-        ss.ple.emb_host = ple_emb_host.data();
-#if defined(STRATA_GPU_METAL)
-        if (metal_window_slim) {
+            if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
+            ss.ple.table = &ple_table;
+            ss.ple.token = &ss.ple_token;
+            ss.ple.prev = ss.ple_prev;
+            ss.ple.emb_host = ple_emb_host.data();
             // PleRun::ready is also the Metal window's PLE enable switch; its row and scratch
             // buffers are in Window, so retain only non-dereferenced readiness markers here.
             ss.ple.emb_dev = reinterpret_cast<float*>(metal_ple_marker);
@@ -7942,13 +7845,17 @@ int main(int argc, char** argv) {
         } else
 #endif
         {
-            if (cudaMalloc((void**) &ple_emb_dev, (size_t) strata::kernels::NG_N_EMBD * 4) != cudaSuccess ||
-                cudaMalloc((void**) &ple_scratch, strata::core::ple_run_scratch_bytes()) != cudaSuccess) {
-                std::fprintf(stderr, "strata generate: the PLE buffers failed\n");
+            // The six blk.1.ple_* tensors, constants, table-row checks and PLE buffers use the same wiring
+            // as LayerSegment::open; the PLE I/O policy above remains generate's.
+            strata::program::startup::PleSessionOptions ple_opts;
+            ple_opts.native_ple_key = o.native_ple_key;
+            ple_opts.injected_delay_us = o.ple_delay_us;
+            std::string ple_err;
+            if (!strata::program::startup::wire_ple_session(wt, ss, ple_table, ple_consts_run, ple_opts,
+                                                            ple_emb_host, ple_emb_dev, ple_scratch, ple_err)) {
+                std::fprintf(stderr, "strata generate: %s\n", ple_err.c_str());
                 return 1;
             }
-            ss.ple.emb_dev = ple_emb_dev;
-            ss.ple.scratch = ple_scratch;
         }
     } else {
         std::fprintf(stderr,
@@ -26442,6 +26349,9 @@ int main(int argc, char** argv) {
                 if (!pump(false)) return false;
             return pmtp_settle();
         };
+        // One explicit request trace object for this serving driver (not a process singleton); it opens
+        // STRATA_REQ_TRACE lazily and each request pairs request_start with request_end.
+        strata::program::ReqTrace request_trace;
         for (;;) {
             line_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
@@ -27310,7 +27220,7 @@ int main(int argc, char** argv) {
             }
             cur = ids;
             const Clock::time_point r0 = Clock::now();
-            strata::program::ReqTrace::get().request_start(n, max_new);
+            request_trace.request_start(n, max_new);
             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
             tr("r0");
             strata::core::conversation_checkpoint_join(nullptr);   // STRATA_CKPT_ASYNC: the last save's copy has landed
@@ -32177,7 +32087,7 @@ int main(int argc, char** argv) {
             bool hold_on = req_hold_n > 0 && req_hold_id >= 0;
             auto cap_now = [&]() -> int64_t { return hold_on ? std::min<int64_t>(max_new, req_hold_n) : (int64_t) max_new; };
             const Clock::time_point d0 = Clock::now();
-            strata::program::ReqTrace::get().decode_start(p, prompt_ms, ver.ms_wait, ver.ms_pool, ver.ms_host,
+            request_trace.decode_start(p, prompt_ms, ver.ms_wait, ver.ms_pool, ver.ms_host,
                                                           ver.ms_commit, drive.d.cache_hits, drive.d.multi_misses,
                                                           drive.d.pcie_experts);
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
@@ -34964,7 +34874,7 @@ int main(int argc, char** argv) {
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
-                    strata::program::ReqTrace::get().window(T, p, msd(round0, tw3), msd(tw0, tw1), msd(tw1, tw2),
+                    request_trace.window(T, p, msd(round0, tw3), msd(tw0, tw1), msd(tw1, tw2),
                                            msd(tw2, tw3), ver.ms_wait, ver.ms_pool, ver.ms_host,
                                            ver.ms_commit, drive.d.cache_hits, drive.d.multi_misses,
                                            drive.d.pcie_experts);
@@ -35520,7 +35430,7 @@ int main(int argc, char** argv) {
                             (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
                             (long long) req_offload, chain_txt, (long long) req_chunk,
                             (long long) (sp.chain_experts_streamed() - streamed0));
-                strata::program::ReqTrace::get().request_end(produced_n, dec_windows, prompt_ms, decode_ms, finish,
+                request_trace.request_end(produced_n, dec_windows, prompt_ms, decode_ms, finish,
                                             (int64_t) (sp.chain_experts_streamed() - streamed0),
                                             (int64_t) (src.file_reads() - files0),
                                             (double) (src.file_read_bytes() - file_bytes0) / 1e6,
