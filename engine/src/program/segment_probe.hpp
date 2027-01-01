@@ -24,6 +24,10 @@ struct HostPlan {
     bool parity = false;
     bool pcie = false;
     bool time_experts = false;
+    bool trace_experts = false;
+    Ranking calibrated;
+
+    bool single_path() const { return time_experts || trace_experts; }
 };
 
 struct CacheStats {

@@ -191,10 +191,11 @@ bool SegmentWindow::enable_expert_dma(std::string& err) {
     const auto& layout = kernels::cpu::expert_layout();
     auto* plan = dispatch_.plan;
     if (!seg_ || !cursor_.idle() || adaptive_ || next_ || native_input_ || dma_ || dispatch_.experts ||
-        dispatch_.fetch_admit || seg_->expert_storage().resident_bytes || !plan || !plan->publish || !plan->fetch ||
+        dispatch_.fetch_admit || (seg_->expert_storage().resident_bytes && !dispatch_.cache_base) ||
+        !plan || !plan->publish || !plan->fetch ||
         plan->staging_cap < DmaSource::width || seg_->geometry().n_expert_used != DmaSource::width ||
         !layout.native || layout.max_blob % sizeof(float)) {
-        err = "window: expert DMA needs a fresh standalone native segment with file-backed misses";
+        err = "window: expert DMA needs a fresh standalone native segment and static slots for a RAM complement";
         return false;
     }
 #if defined(STRATA_HAVE_Q4S)

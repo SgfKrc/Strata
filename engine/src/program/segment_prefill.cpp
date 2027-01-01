@@ -61,7 +61,7 @@ void usage() {
                          "--cut K [--chunk N] [--tokens a,b,c] [--n N] [--dump FILE] [--device N] "
                          "[--check [--expert-slots N --expert-profile PATH | "
                          "--super N [--tail-super N] [--expert-prefetch | [--allow-fallback] [--fail-tail-pin tables|rows]]] "
-                         "| --windows [--expert-slots N --expert-profile PATH [[--expert-ram-mib N] [--expert-loan] | [--expert-pcie [--time-experts]] [--expert-swaps N] | --expert-parity]] "
+                         "| --windows [--expert-slots N --expert-profile PATH [[--expert-ram-mib N] [--expert-loan] | --expert-pcie (--trace-experts | --expert-ram-mib N) | [--expert-pcie [--time-experts]] [--expert-swaps N [--calibrated-profile PATH]] | --expert-parity]] "
                          "| --loopback PORT --session HEX32 [--recover SCENARIO | "
                          "--super N [--tail-super N] [--frame-bytes N] [--fragment-fault duplicate|missing|cancel|retry "
                          "| --recover clean|reconnect|cancel-first|cancel] | "
@@ -73,7 +73,7 @@ void usage() {
 
 Options parse(int argc, char** argv) {
     Options o;
-    std::string profile;
+    std::string profile, calibrated;
     int64_t n = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string_view key = argv[i];
@@ -89,6 +89,7 @@ Options parse(int argc, char** argv) {
         if (key == "--expert-parity") { o.host.parity = true; continue; }
         if (key == "--expert-pcie") { o.host.pcie = true; continue; }
         if (key == "--time-experts") { o.host.time_experts = true; continue; }
+        if (key == "--trace-experts") { o.host.trace_experts = true; continue; }
         if (key == "--serve") { o.serve = true; continue; }
         if (key == "--measure-prefill") { o.service.measure_prefill = true; continue; }
         if (key == "--time-service") { o.service.time_service = true; continue; }
@@ -116,6 +117,9 @@ Options parse(int argc, char** argv) {
         } else if (key == "--expert-profile") {
             profile = value;
             if (profile.empty()) throw std::invalid_argument("empty expert profile");
+        } else if (key == "--calibrated-profile") {
+            if (!calibrated.empty() || !*value) throw std::invalid_argument("expected one calibrated profile");
+            calibrated = value;
         } else if (key == "--super" || key == "--tail-super") {
             auto& cap = key == "--super" ? o.layer.head_cap : o.layer.tail_cap;
             cap = number<int64_t>(value);
@@ -190,28 +194,44 @@ Options parse(int argc, char** argv) {
     if (o.host.parity && (!o.windows || !o.slots || o.host.loan || o.host.budget || o.host.swaps ||
                           (n < 0 ? o.ids.size() != 1 : n != 1)))
         throw std::invalid_argument("expert parity requires one input and static cached --windows");
-    if (o.host.pcie && (!o.windows || !o.slots || o.host.loan || o.host.budget || o.host.parity))
-        throw std::invalid_argument("expert PCIe comparison requires cached --windows without RAM, loan or parity");
-    if (o.host.time_experts && (!o.host.pcie || std::getenv("STRATA_ROUTE_DUMP")))
+    if (o.host.pcie && (!o.windows || !o.slots || o.host.loan || o.host.parity || (o.host.budget && o.host.single_path())))
+        throw std::invalid_argument("expert PCIe needs cached --windows without loan or parity; RAM needs strict replay");
+    const auto* dump = std::getenv("STRATA_ROUTE_DUMP");
+    if (o.host.time_experts && (!o.host.pcie || dump))
         throw std::invalid_argument("--time-experts requires --expert-pcie without STRATA_ROUTE_DUMP");
+    if (o.host.trace_experts && (!o.host.pcie || o.host.swaps || o.host.time_experts || !dump || !*dump ||
+                                 n == 1 || (n < 0 && o.ids.size() == 1)))
+        throw std::invalid_argument("--trace-experts requires static --expert-pcie, prefill and STRATA_ROUTE_DUMP without timing");
+    if (!calibrated.empty() && (!o.host.pcie || !o.host.swaps || o.host.time_experts))
+        throw std::invalid_argument("--calibrated-profile requires strict --expert-pcie with --expert-swaps");
     if (o.slots || !profile.empty()) {
         const auto& geometry = core::kCompiledGeometry;
         if ((!o.check && !o.windows) || o.layer.head_cap || profile.empty() || !o.slots ||
             o.slots > std::min(o.cut, geometry.n_layers - o.cut) * geometry.n_expert)
             throw std::invalid_argument("static cache requires ordinary --check or --windows, a profile and slots that fit both ranges");
-        int64_t requested;
-        Ranking ranked;
-        if (!core::read_expert_profile(profile, geometry.n_layers, geometry.n_expert, ranked, requested, err))
-            throw std::invalid_argument(err);
-        int64_t remaining[] = {o.slots, o.slots};
-        for (const auto& pair : ranked) {
-            auto& left = remaining[pair.first >= o.cut];
-            if (!left) continue;
-            o.ranked.push_back(pair);
-            --left;
+        auto select = [&](const std::string& path, Ranking& selected) {
+            int64_t requested;
+            Ranking ranked;
+            if (!core::read_expert_profile(path, geometry.n_layers, geometry.n_expert, ranked, requested, err))
+                throw std::invalid_argument(err);
+            int64_t remaining[] = {o.slots, o.slots};
+            for (const auto& pair : ranked) {
+                auto& left = remaining[pair.first >= o.cut];
+                if (!left) continue;
+                selected.push_back(pair);
+                --left;
+            }
+            if (remaining[0] || remaining[1]) throw std::invalid_argument("not enough ranked experts in segment");
+            if (o.host.budget) o.host.ranked = std::move(ranked);
+        };
+        select(profile, o.ranked);
+        if (!calibrated.empty()) {
+            select(calibrated, o.host.calibrated);
+            if (o.ranked == o.host.calibrated) throw std::invalid_argument("identical initial placement");
+            for (size_t index = 0; index < o.ranked.size(); ++index)
+                if (o.ranked[index].first != o.host.calibrated[index].first)
+                    throw std::invalid_argument("calibrated profile changed slot layer");
         }
-        if (remaining[0] || remaining[1]) throw std::invalid_argument("not enough ranked experts in segment");
-        if (o.host.budget) o.host.ranked = std::move(ranked);
         o.staged.size = o.chunk;
     }
     if (network && !o.fragments.frame) o.fragments.frame = strata::program::wire::Plan::cap;
