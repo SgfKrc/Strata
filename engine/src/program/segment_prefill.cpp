@@ -682,6 +682,8 @@ bool run(Options& o, Path path, Result& out, std::string& err, bool control = fa
     return true;
 }
 
+// The probe owns one matrix case per process: these process-wide switches are deliberately set
+// once and not restored, because the process exits after this case.
 void fixed_settings(const parity::LayerCheck& layer, bool cache_windows) {
     auto set = [](const char* key, const char* value) {
 #if defined(_WIN32)
