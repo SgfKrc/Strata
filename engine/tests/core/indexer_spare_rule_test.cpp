@@ -48,32 +48,33 @@ static void check_checkpoint_rule() {
 static void check_keep_boundaries() {
     const int64_t block = 4;
     for (bool shadow : {false, true}) {
-        // pos0 0..3, T=8: keep 1..3 stay in the starting row, keep 4..7 land in the interior
-        // row 1 (the rejected suffix completed a block the next window will not replay over).
+        // pos0 0, T=8: keep 1..3 stay in the starting row 0 while the window reaches row 2,
+        // so the rejected suffix overwrote the spare row the next window fills; keep 4..7 land
+        // in row 1 and leave the replay to the next window.
         for (int64_t keep = 1; keep <= 7; ++keep) {
             const auto r = indexer_spare_rewind(0, 8, keep, block, shadow);
-            const bool expected = keep >= 4;
+            const bool expected = keep < 4;
             expect(r.needed == expected && r.row == (keep < 4 ? 0 : 1) && r.block_pos == 0 &&
                    r.shadow == (expected && shadow), "keep boundary at a block-aligned start");
         }
-        // pos0 1, T=8: start row 0, exclusive end row 2; keep 3..6 land in interior row 1.
+        // pos0 1, T=8: start row 0, exclusive end row 2; only keep 1..2 end in the starting row.
         for (int64_t keep = 1; keep <= 7; ++keep) {
             const auto r = indexer_spare_rewind(1, 8, keep, block, shadow);
-            const bool expected = keep >= 3 && keep <= 6;
+            const bool expected = keep <= 2;
             const int64_t row = keep < 3 ? 0 : keep <= 6 ? 1 : 2;
             expect(r.needed == expected && r.row == row &&
                    r.block_pos == (row == 0 ? 0 : (row - 1) * block) &&
                    r.shadow == (expected && shadow),
                    "keep boundary from a mid-block start");
         }
-        // A full commit or a keep in the window end's row never needs the restore.
+        // A full commit, a later-row keep, or a one-block short window needs no restore.
         const auto full = indexer_spare_rewind(0, 8, 8, block, shadow);
         expect(!full.needed && !full.shadow, "full commit publishes its spare");
         const auto tail = indexer_spare_rewind(8, 8, 4, block, shadow);
-        expect(tail.needed && tail.row == 3 && tail.block_pos == 8 && tail.shadow == shadow,
-               "interior row after a non-aligned start");
+        expect(!tail.needed && !tail.shadow, "a keep in a later row leaves the replay to the next window");
         const auto short_window = indexer_spare_rewind(0, 4, 3, block, shadow);
-        expect(!short_window.needed, "a one-block window cannot land in an interior row");
+        expect(short_window.needed && short_window.row == 0 && short_window.shadow == shadow,
+               "a partial keep in the starting row restores the spare");
     }
 }
 
@@ -129,7 +130,7 @@ static void check_e12_shadow_restore() {
            "restore leaves absent shadow buffers untouched");
     // A partial commit whose spare rewind is not needed does no shadow work either.
     HostIndexer rewind;
-    const auto none = indexer_spare_rewind(0, 4, 3, 4, true);
+    const auto none = indexer_spare_rewind(0, 8, 4, 4, true);
     expect(!none.needed && !none.shadow, "no rewind, no shadow work");
     const auto saved = rewind.q8;
     rewind.restore(none);

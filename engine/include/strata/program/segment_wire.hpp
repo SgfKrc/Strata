@@ -319,7 +319,9 @@ inline void validate(const Plan& p, const Frame& f, uint32_t crc) {
     require(f.data.size() == s.bytes && crc32c(f.data) == crc, "payload length or CRC");
     const auto op = f.label.op;
     if (op == Op::Hello || op == Op::Ready || op == Op::Status) require(f.data == hello(p), "model or plan mismatch");
-    if (op == Op::Verify || op == Op::Drain || op == Op::Ack || op == Op::Cancel)
+    // Verify/Drain/Cancel requests carry [decision u64][keep u32][reserved u32][prefix u64].
+    // Ack responses instead carry [position u64][prefix u64], so offset 12 is part of the prefix.
+    if (op == Op::Verify || op == Op::Drain || op == Op::Cancel)
         require(!get<uint32_t>(f.data, 12), "reserved decision field");
     if (s.format == Format::Control) return;
     const size_t start = op == Op::Verify || op == Op::Result ? p.decision_bytes() : 0;

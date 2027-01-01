@@ -494,14 +494,18 @@ static void check_plan_table() {
     for (const auto& c : invalid)
         expect(rejected([&] { hello(c.plan); }), c.name);
 
-    // Ack's reserved decision word is checked like Verify/Drain/Cancel.
+    // Verify/Drain/Cancel requests carry a reserved decision word at offset 12; Ack responses
+    // carry [position u64][prefix u64] there instead, so a nonzero prefix high word is valid.
     const Frame drain{Label{Session{1}, 9, 1, 5, 0, Op::Drain}, Bytes(24)};
     const auto ack_label = response(drain.label);
     expect(ack_label.op == Op::Ack && shape(base, ack_label).bytes == base.decision_bytes(), "ack decision shape");
     Frame ack{ack_label, Bytes(base.decision_bytes())};
+    put(ack.data, 0, 5ull);
+    put(ack.data, 8, 0x1122334455667788ull);
     validate(base, ack, crc32c(ack.data));
-    put(ack.data, 12, 1u);
-    expect(rejected([&] { validate(base, ack, crc32c(ack.data)); }), "ack reserved decision field");
+    Frame drain_bad = drain;
+    put(drain_bad.data, 12, 1u);
+    expect(rejected([&] { validate(base, drain_bad, crc32c(drain_bad.data)); }), "drain reserved decision field");
 }
 
 static void check_service() {

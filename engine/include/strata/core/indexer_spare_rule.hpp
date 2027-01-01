@@ -45,13 +45,14 @@ inline IndexerSpareRestore indexer_spare_checkpoint(int64_t tokens, int64_t bloc
 }
 
 /// After a T-row window at `pos0` commits only its first `keep` rows: the spare row needs the
-/// `dead` restore exactly when the accepted prefix lands in a pooled row other than both the
-/// window's starting row and its exclusive end row.  That is the case the rejected suffix
-/// completed a block that the next window will not replay over the old spare.
+/// `dead` restore exactly when the accepted prefix still ends in the window's starting pooled row
+/// and the window reaches into a later row.  Then the rejected suffix wrote past the spare row the
+/// next window will fill again, and the next window will not replay that overwrite.  A commit into
+/// a later row, or one whose end lands in a new row, leaves the spare to the next window's replay.
 inline IndexerSpareRestore indexer_spare_rewind(int64_t pos0, int64_t T, int64_t keep, int64_t block,
                                                 bool shadow_present) {
     const auto spare = indexer_spare_at(pos0 + keep, block);
-    const bool needed = spare.row != pos0 / block && spare.row != (pos0 + T) / block;
+    const bool needed = spare.row == pos0 / block && spare.row != (pos0 + T) / block;
     return {needed, spare.row, spare.block_pos, needed && shadow_present};
 }
 
