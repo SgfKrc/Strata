@@ -163,6 +163,8 @@ void Stage::reset() {
     commits = chunks = cancels = timeouts = 0;
     state_checks = state_check_ns = client_ack_ns = 0;
     verify_ns = commit_ns = 0;
+    window.reset_verify_layer_timers();
+    wait_start_ms = host_start_ms = 0;
     fit = uploads = 0;
     prefill_bytes = 0;
     layer_flow.clear();

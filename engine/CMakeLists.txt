@@ -1042,6 +1042,10 @@ if(STRATA_BUILD_TESTS OR TARGET segment_prefill_probe)
   add_executable(segment_probe_test tests/program/segment_probe_test.cpp src/core/conversation_file.cpp)
   target_link_libraries(segment_probe_test PRIVATE strata_kernels_cpu)
   add_test(NAME segment_probe_test COMMAND segment_probe_test)
+  # CPU-only: vector-only per-layer verifier timing helper (accumulate/clear/merge/reject).
+  add_executable(verify_layer_timers_test tests/core/verify_layer_timers_test.cpp)
+  target_include_directories(verify_layer_timers_test PRIVATE include)
+  add_test(NAME verify_layer_timers_test COMMAND verify_layer_timers_test)
   # CPU-only: SegmentWindow's unbound-window gates must reject before any device work (M3).
   if(TARGET strata_engine)
     add_executable(segment_window_gate_test tests/program/segment_window_gate_test.cpp)

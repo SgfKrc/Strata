@@ -91,10 +91,11 @@ void print_done(const Stage& stage, const Plan& plan, const Channel& channel, un
                     (unsigned long long) ((stage.window.layer_host_ms() - stage.host_start_ms) * 1e6));
     }
     if (stage.measure_verify_layers) {
-        // Per-source-layer request deltas: arrays are accumulated in double milliseconds, reset at
-        // begin_windows, and converted per element to truncated nanoseconds. Each sum differs from
-        // the unchanged scalar layer_wait_ns/layer_host_ns by double rounding plus at most n_layers ns
-        // of per-element truncation (<=40 ns for 40 layers).
+        // Per-source-layer request deltas: wait is ms_wait, pool is ms_pool (the host mapping).
+        // Arrays are accumulated in double milliseconds, reset at begin_windows, and converted per
+        // element to truncated nanoseconds. Each sum differs from the unchanged scalar
+        // layer_wait_ns/layer_host_ns by double rounding plus at most n_layers ns of per-element
+        // truncation (<=40 ns for 40 layers).
         const auto& waits = stage.window.verify_layer_wait_ms();
         const auto& pools = stage.window.verify_layer_pool_ms();
         std::printf(",\"verify_layer_wait_ns\":[");

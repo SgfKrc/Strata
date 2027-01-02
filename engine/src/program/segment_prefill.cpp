@@ -74,7 +74,7 @@ void usage() {
                          "--serve [--super N [--tail-super N] [--frame-bytes N] | "
                          "--expert-pcie [--expert-slots N --expert-profile PATH "
                          "[--expert-swaps N [--expert-swap-retain-heat] [--expert-swap-multi]]]] [--eos-ids IDS] "
-                         "[--measure-prefill] [--measure-snapshot] [--time-service] [--measure-verify-layers] [--defer-state-checks] [--fast-snapshot-crc] "
+                         "[--measure-prefill] [--measure-snapshot] [--time-service [--measure-verify-layers]] [--defer-state-checks] [--fast-snapshot-crc] "
                          "[--reuse-checkpoint] [--snapshot-views] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
 }
@@ -193,6 +193,8 @@ void validate_serve(Options& o, int64_t n, const std::string& profile) {
                      o.service.measure_snapshot || o.service.time_service || o.service.measure_verify_layers ||
                      o.service_fault != parity::ServiceFault::None))
         throw std::invalid_argument("service options require --serve");
+    if (o.service.measure_verify_layers && !o.service.time_service)
+        throw std::invalid_argument("--measure-verify-layers requires --time-service");
     if (o.serve && (o.port < 0 || n >= 0 || !o.ids.empty() || !o.scenario.empty()))
         throw std::invalid_argument("--serve needs --loopback and reads GEN requests instead of probe cases");
     const auto* dump = std::getenv("STRATA_ROUTE_DUMP");

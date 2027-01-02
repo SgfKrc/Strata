@@ -1366,13 +1366,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     strata::kernels::fused_gr_persist_init();   // opt-in STRATA_HC_PERSIST=1 (HIP)
     wt_ = &wt;
     g_ = &g;
-    if (measure_layers_) {
-        layer_wait_ms_.assign((size_t) g.n_layers, 0.0);
-        layer_pool_ms_.assign((size_t) g.n_layers, 0.0);
-    } else {
-        layer_wait_ms_.clear();
-        layer_pool_ms_.clear();
-    }
+    layer_timers_.configure(measure_layers_, g.n_layers);
     ss_ = &ss;
     hits_ = hits;
     head_ = head;
@@ -10599,30 +10593,24 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
 
 void Verifier::set_measure_verify_layers(bool on) {
     measure_layers_ = on;
-    if (!on) {
-        layer_wait_ms_.clear();
-        layer_pool_ms_.clear();
-    } else if (g_ != nullptr && layer_wait_ms_.size() != (size_t) g_->n_layers) {
-        layer_wait_ms_.assign((size_t) g_->n_layers, 0.0);
-        layer_pool_ms_.assign((size_t) g_->n_layers, 0.0);
-    }
+    if (g_ != nullptr) layer_timers_.configure(on, g_->n_layers);
+    else layer_timers_.clear();
 }
 
 void Verifier::reset_verify_layer_timers() {
-    std::fill(layer_wait_ms_.begin(), layer_wait_ms_.end(), 0.0);
-    std::fill(layer_pool_ms_.begin(), layer_pool_ms_.end(), 0.0);
+    layer_timers_.reset();
 }
 
 void Verifier::add_layer_wait(int64_t layer, double ms) {
     ms_wait += ms;
-    if (measure_layers_ && layer >= 0 && (size_t) layer < layer_wait_ms_.size())
-        layer_wait_ms_[(size_t) layer] += ms;
+    // An enabled out-of-range source layer is rejected by the helper; close the per-layer
+    // measurement rather than silently leave a sum that disagrees with ms_wait.
+    if (!layer_timers_.add_wait(layer, ms)) layer_timers_.clear();
 }
 
 void Verifier::add_layer_pool(int64_t layer, double ms) {
     ms_pool += ms;
-    if (measure_layers_ && layer >= 0 && (size_t) layer < layer_pool_ms_.size())
-        layer_pool_ms_[(size_t) layer] += ms;
+    if (!layer_timers_.add_pool(layer, ms)) layer_timers_.clear();
 }
 
 void Verifier::absorb_stats(Verifier& o) {
@@ -10630,14 +10618,7 @@ void Verifier::absorb_stats(Verifier& o) {
     windows += o.windows;
     o.ms_wait = o.ms_pool = o.ms_host = o.ms_commit = 0;
     o.windows = 0;
-    if (measure_layers_ && o.measure_layers_ && layer_wait_ms_.size() == o.layer_wait_ms_.size()) {
-        for (size_t i = 0; i < layer_wait_ms_.size(); ++i) {
-            layer_wait_ms_[i] += o.layer_wait_ms_[i];
-            layer_pool_ms_[i] += o.layer_pool_ms_[i];
-            o.layer_wait_ms_[i] = 0.0;
-            o.layer_pool_ms_[i] = 0.0;
-        }
-    }
+    layer_timers_.merge_from(o.layer_timers_);
     for (int k = 0; k < 2; ++k)
         for (int i = 0; i < kProfPer; ++i) { prof_sum_[k][i] += o.prof_sum_[k][i]; o.prof_sum_[k][i] = 0; }
     prof_windows_ += o.prof_windows_;

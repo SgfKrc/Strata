@@ -34,8 +34,8 @@ public:
     bool init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int64_t pos, std::string& err,
               const HandoffBuffer* native_input = nullptr, const core::ExpertCache* cache = nullptr, int64_t refills = 0);
     const core::ExpertDispatch& dispatch() const { return dispatch_; }
-    double layer_wait_ms() const { return ver_.ms_wait; }
-    double layer_host_ms() const { return ver_.ms_pool; }
+    double layer_wait_ms() const { return ver_.ms_wait; }   // layer_wait_ns / verify_layer_wait_ns
+    double layer_host_ms() const { return ver_.ms_pool; }   // ms_pool -> layer_host_ns / verify_layer_pool_ns
     // --measure-verify-layers: forward the opt-in switch and expose the per-source-layer arrays.
     // Off leaves the arrays empty, as the verifier never allocates them.
     void set_measure_verify_layers(bool on) { ver_.set_measure_verify_layers(on); }

@@ -240,6 +240,13 @@ int main(int argc, char** argv) {
                     "verify layer measurement without --serve");
     expect_rejected(probe, "--pack x --native-dense-gguf x --ple-gguf x --cut 20 --windows --measure-verify-layers",
                     "service options require --serve", errpath, "verify layer measurement in --windows");
+    expect_rejected(probe, assets + " --serve --loopback 0 --measure-verify-layers",
+                    "--measure-verify-layers requires --time-service", errpath,
+                    "verify layer measurement without --time-service");
+    expect_rejected(probe,
+                    assets + " --serve --loopback 0 --expert-pcie --expert-slots 128 --expert-profile x --expert-swaps 4 --measure-verify-layers",
+                    "--measure-verify-layers requires --time-service", errpath,
+                    "swap verify layer measurement without --time-service");
 
     if (!write_profile(profile)) {
         ++failures;
@@ -249,7 +256,7 @@ int main(int argc, char** argv) {
             profile.string() + " --expert-swaps 4";
         for (const char* extra : {"", " --expert-swap-retain-heat", " --expert-swap-multi",
                                   " --expert-swap-retain-heat --expert-swap-multi",
-                                  " --measure-verify-layers", " --measure-verify-layers --time-service"}) {
+                                  " --measure-verify-layers --time-service"}) {
             const std::string args = positive + extra;
             const PositiveRun got = run_positive(probe, args, errpath);
             if (got.code != 1) {
@@ -277,7 +284,7 @@ int main(int argc, char** argv) {
             }
         }
     }
-    for (const char* extra : {"--measure-verify-layers", "--measure-verify-layers --time-service"}) {
+    for (const char* extra : {"--measure-verify-layers --time-service"}) {
         const std::string args = assets + " --serve --loopback 0 " + extra;
         const PositiveRun got = run_positive(probe, args, errpath);
         if (got.code != 1) {

@@ -23,6 +23,7 @@
 #include "strata/execution/runtime_policy.hpp"
 
 #include "strata/core/green_ctx.hpp"
+#include "strata/core/verify_layer_timers.hpp"
 #include <array>
 #include <cstdio>
 
@@ -638,17 +639,20 @@ public:
     }
     bool pcie_balance_on() const { return bal_ != nullptr && m_bal_ != nullptr; }
 
+    // ms_wait is the host wait reported as layer_wait_ns; ms_pool is the post-doorbell host
+    // processing reported as layer_host_ns. --measure-verify-layers accumulates the same two
+    // quantities per source layer (VerifyLayerTimers: pool_ms is the ms_pool/host mapping).
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     int64_t windows = 0;
-    /// --measure-verify-layers (opt-in, fixed-GPU service only): accumulate ms_wait / ms_pool per
-    /// source layer l in [0, n_layers).  Off by default: init allocates nothing and the timing
-    /// helpers keep the existing scalar adds, only checking the flag before the per-layer add.
-    /// Set before init; the arrays stay in double ms so each layer's sum is the same quantity as
-    /// the scalar (report converts with *1e6 and truncates).
+    /// --measure-verify-layers (opt-in, fixed-GPU service only, requires --time-service):
+    /// accumulate ms_wait / ms_pool per source layer l in [0, n_layers).  Off by default: init
+    /// allocates nothing and the inline timing helper only checks the flag before the existing
+    /// scalar add.  Set before init; arrays stay double ms so each layer's sum matches the scalar
+    /// (report converts with *1e6 and truncates).
     void set_measure_verify_layers(bool on);
     void reset_verify_layer_timers();
-    const std::vector<double>& verify_layer_wait_ms() const { return layer_wait_ms_; }
-    const std::vector<double>& verify_layer_pool_ms() const { return layer_pool_ms_; }
+    const std::vector<double>& verify_layer_wait_ms() const { return layer_timers_.wait_ms; }
+    const std::vector<double>& verify_layer_pool_ms() const { return layer_timers_.pool_ms; }
     /// STRATA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
     std::string profile_report();
@@ -661,7 +665,7 @@ private:
     void add_layer_wait(int64_t layer, double ms);
     void add_layer_pool(int64_t layer, double ms);
     bool measure_layers_ = false;
-    std::vector<double> layer_wait_ms_, layer_pool_ms_;
+    VerifyLayerTimers layer_timers_;
     const GreenPartition* green_ = nullptr;
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);

@@ -24,8 +24,9 @@ struct Options {
     bool measure_prefill = false;
     bool measure_snapshot = false;
     bool time_service = false;
-    // Opt-in per-source-layer verifier timing (verify_layer_wait_ns / verify_layer_pool_ns);
-    // accepted only with --serve, off by default, and absent from the report unless enabled.
+    // Opt-in per-source-layer verifier timing (verify_layer_wait_ns / verify_layer_pool_ns;
+    // pool is the ms_pool / host mapping); accepted only with --serve --time-service, off by
+    // default, and absent from the report unless enabled.
     bool measure_verify_layers = false;
     // Fixed-GPU service swap-in (explicit opt-in): per-round same-layer swap limit; 0 keeps the
     // static service byte-for-byte. The cache slots are a process-lifetime resource; only the
