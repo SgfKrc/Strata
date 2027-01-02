@@ -106,6 +106,23 @@ void print_done(const Stage& stage, const Plan& plan, const Channel& channel, un
             std::printf("%s%llu", index ? "," : "", (unsigned long long) (pools[index] * 1e6));
         std::printf("]");
     }
+    if (stage.measure_verify_dma) {
+        std::printf(",\"verify_dma\":[");
+        bool first = true;
+        for (const auto& layer : stage.window.verify_dma_totals()) {
+            std::printf("%s{\"active\":%llu,\"copies\":%llu,\"gather_ns\":%llu,\"submit_ns\":%llu,"
+                        "\"pending_ns\":%llu,\"active_wait_ns\":%llu,\"exposed_ns\":%llu", first ? "" : ",",
+                        (unsigned long long) layer.active, (unsigned long long) layer.copies,
+                        (unsigned long long) layer.gather_ns, (unsigned long long) layer.submit_ns,
+                        (unsigned long long) layer.pending_ns, (unsigned long long) layer.active_wait_ns,
+                        (unsigned long long) layer.exposed_ns);
+            if (pipelined(stage.expert_dma))
+                std::printf(",\"interleave_ns\":%llu", (unsigned long long) layer.interleave_ns);
+            std::printf("}");
+            first = false;
+        }
+        std::printf("]");
+    }
     if (timing) print_timing(*timing);
     if (finish) std::printf(",\"finish\":\"%s\",\"cursor\":%zu,\"client_ack_ns\":%llu",
                             finish, cursor, (unsigned long long) stage.client_ack_ns);
@@ -768,6 +785,8 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
     stage.measure_prefill = options.measure_prefill;
     stage.time_service = options.time_service;
     stage.measure_verify_layers = options.measure_verify_layers;
+    stage.measure_verify_dma = options.measure_verify_dma;
+    stage.expert_dma = options.expert_dma;
     stage.swap_retain_heat = options.swap_retain_heat;
     stage.state_tracking = serving || !scenario.empty();
     stage.capture_checkpoint = !scenario.empty() || (serving && !port);

@@ -143,6 +143,8 @@ struct Stage {
     // reset at begin_windows (request baseline) and Stage::reset, then reported as ns deltas
     // alongside the unchanged scalar baselines.
     bool measure_verify_layers = false;
+    bool measure_verify_dma = false;
+    ExpertDma expert_dma = ExpertDma::Blobs;
     uint64_t verify_ns = 0, commit_ns = 0;
     double wait_start_ms = 0, host_start_ms = 0;
     uint64_t prefill_bytes = 0;

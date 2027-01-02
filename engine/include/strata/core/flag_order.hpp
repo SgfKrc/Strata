@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -48,6 +49,7 @@ inline void flag_raise_max(uint32_t* flag, uint32_t value) {
 struct FlagRaise {
     uint32_t* flag;
     uint32_t value;
+    std::chrono::steady_clock::time_point* ready = nullptr;
 };
 
 inline bool flag_b_memop_enabled() {
@@ -146,6 +148,7 @@ inline cudaError_t raise_flag_b_ordered(bool copies_queued, cudaStream_t copy, F
     slot->value = value;
     return cudaLaunchHostFunc(copy, [](void* p) {
         FlagRaise* s = (FlagRaise*) p;
+        if (s->ready) *s->ready = std::chrono::steady_clock::now();
         flag_raise_max(s->flag, s->value);
     }, slot);
 }

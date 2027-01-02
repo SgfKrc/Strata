@@ -606,7 +606,7 @@ void Stage::begin_windows() {
     else {
         check(window.init(segment, pool, history.size(), err, nullptr, gpu ? gpu->cache() : nullptr), err);
         if (gpu) {
-            check(window.enable_expert_dma(err), err);
+            check(window.enable_expert_dma(err, expert_dma, measure_verify_dma), err);
             if (gpu->swap_limit > 0) check(window.enable_swaps(gpu->experts.cache, err), err);
         }
         initialized = true;

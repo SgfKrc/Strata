@@ -6740,6 +6740,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #endif
     using namespace strata::kernels;
     const OnDevice on_device(device_);
+    if (!dma_steps_.empty()) {
+        if (T != 1 || next_) { err = "verify: DMA timing requires a standalone T=1 window"; return false; }
+        std::fill(dma_steps_.begin(), dma_steps_.end(), VerifyDmaStep{});
+    }
     last_batch_ = false;
     split_logits_materialized_ = false;
     bitplane_logits_materialized_ = false;
@@ -7093,6 +7097,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         strata_load_fence();   // the layer rang: the GPU's activations are read after it (a no-op on x86)
         const Clock::time_point b = Clock::now();
+        if ((size_t) k < dma_steps_.size() && l == lb_ + k) {
+            dma_steps_[k].waiting = a;
+            dma_steps_[k].rang = b;
+        }
         if (dev_pcie_run && h_dev_skip_ != nullptr && (size_t) k < dev_skip_n_ &&
             ((const volatile uint32_t*) h_dev_skip_)[k] != 0u) {
             if (g_trace) trace_ev("DEV-PCIE-SKIP", k, l, (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
@@ -7215,7 +7223,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     commit_pending_ = false;
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     if (copy_used_) {
-        cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
+        const auto copied = cudaStreamSynchronize(copy_);
+        if (segment_commit_ && copied != cudaSuccess) {
+            err = std::string("verify: segment DMA drain: ") + cudaGetErrorString(copied);
+            return false;
+        }
         copy_used_ = false;
     }
     if (h_bal_ != nullptr && !all_resident_ && !bal_paused_) pcie_balance_window(steps, G);
@@ -7550,22 +7562,41 @@ void Verifier::raise_flag_b_ordered(uint32_t want) {
 // groups).  Staging is split between the two token groups of a split window.
 void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes) {
     Verifier* v = (Verifier*) ctx;
-    const uint32_t want = v->cur_layer_ + 1;
-    if (n <= 0) { v->raise_flag_b_ordered(want); return; }   // an empty plan stays behind the copies already queued
-    v->copy_used_ = true;
-    uint8_t* stage = (uint8_t*) v->sink_.staging;                  // this group's half in a split window
+    if (n > 0) v->enqueue_expert_dma(src, n, bytes, 0);
+    v->raise_flag_b_ordered(v->cur_layer_ + 1);
+}
+
+bool Verifier::stage_segment_expert(int slot, const uint8_t* src, size_t bytes, bool query) {
+    if (!segment_commit_ || next_ || last_t_ != 1 || !copy_ || !src || !sink_.staging || sink_.pcie_mode ||
+        !always_publish_ || cur_layer_ >= le_ - lb_ || !sink_.dst2 || !sink_.counts ||
+        slot < 0 || slot >= sink_.staging_cap || slot >= sink_.counts[2] || sink_.dst2[slot] ||
+        bytes != kernels::cpu::expert_layout().blob_bytes(lb_ + cur_layer_)) return false;
+    enqueue_expert_dma(&src, 1, bytes, slot);
+    if (query && slot + 1 < sink_.counts[2]) {
+        const auto status = cudaStreamQuery(copy_);
+        if (status != cudaSuccess && status != cudaErrorNotReady) return false;
+    }
+    return true;
+}
+
+void Verifier::enqueue_expert_dma(const uint8_t* const* src, int count, size_t bytes, int first) {
+    copy_used_ = true;
+    auto* stage = reinterpret_cast<uint8_t*>(sink_.staging + first * bytes);
     // STRATA_DMA_BATCH (midhatn's #807, F12): the group's independent uploads (staging or direct dst2 cache-slot
     // admissions) go through copy_expert_blobs, which checks every submission result and fails closed so flag B never
     // releases consumers to expert weights that were not copied.
     const int batch_mode = strata::core::dma_batch_mode();
-    const auto copied = strata::core::copy_expert_blobs(stage, src, n, bytes, v->copy_, batch_mode, v->sink_.dst2);
+    auto* step = cur_layer_ < dma_steps_.size() ? &dma_steps_[cur_layer_] : nullptr;
+    const auto start = step ? Clock::now() : Clock::time_point{};
+    const auto copied = strata::core::copy_expert_blobs(stage, src, count, bytes, copy_, batch_mode,
+                                                        sink_.dst2 ? sink_.dst2 + first : nullptr);
+    if (step) step->record_submission(start, Clock::now(), count);
     if (copied != cudaSuccess) {
         std::fprintf(stderr, "strata DMA: expert upload failed: %s\n", cudaGetErrorString(copied));
         std::fflush(stderr);
-        v->release_gpu_waits(5000);
+        release_gpu_waits(5000);
         std::abort();
     }
-    v->raise_flag_b_ordered(want);   // copy_used_ is set: the host function runs after this group's uploads
 }
 
 void Verifier::publish_plan(void* ctx) {
@@ -10599,6 +10630,17 @@ void Verifier::set_measure_verify_layers(bool on) {
 
 void Verifier::reset_verify_layer_timers() {
     layer_timers_.reset();
+}
+
+bool Verifier::enable_segment_dma_timing(std::string& error) {
+    if (!segment_commit_ || !measure_layers_ || !copy_ || next_ || le_ <= lb_ || !dma_steps_.empty() ||
+        (size_t) (le_ - lb_) > std::size(flag_sets_) || flag_b_memop_enabled() || dma_batch_mode() != 0) {
+        error = "verify: DMA timing needs standalone segment layer timers, per-copy DMA and host flag B";
+        return false;
+    }
+    dma_steps_.resize(le_ - lb_);
+    for (size_t index = 0; index < dma_steps_.size(); ++index) flag_sets_[index].ready = &dma_steps_[index].ready;
+    return true;
 }
 
 void Verifier::add_layer_wait(int64_t layer, double ms) {

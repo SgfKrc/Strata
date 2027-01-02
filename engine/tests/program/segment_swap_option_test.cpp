@@ -250,6 +250,18 @@ int main(int argc, char** argv) {
                     "--pin-checkpoint-gdn requires --reuse-checkpoint", errpath, "checkpoint pin without reuse");
     expect_rejected(probe, assets + " --measure-verify-layers", "service options require --serve", errpath,
                     "verify layer measurement without --serve");
+    for (const char* extra : {"", " --serve --loopback 0 --expert-pcie",
+                              " --serve --loopback 0 --time-service --measure-verify-layers"})
+        expect_rejected(probe, assets + extra + " --measure-verify-dma", "--measure-verify-dma requires", errpath,
+                        "DMA timing outside a measured GPU service");
+    for (const char* extra : {" --serve --loopback 0", " --windows --expert-pcie"})
+        for (const char* mode : {" --coalesce-expert-dma", " --pipeline-expert-dma", " --pipeline-expert-dma-query"})
+            expect_rejected(probe, assets + extra + mode, "expert DMA mode requires", errpath,
+                            "DMA policy outside a GPU service");
+    for (const char* both : {" --coalesce-expert-dma --pipeline-expert-dma", " --pipeline-expert-dma --coalesce-expert-dma",
+                             " --pipeline-expert-dma --pipeline-expert-dma-query", " --pipeline-expert-dma-query --coalesce-expert-dma"})
+        expect_rejected(probe, assets + " --serve --loopback 0 --expert-pcie" + both, "choose one expert DMA mode",
+                        errpath, "conflicting DMA policies");
     expect_rejected(probe, "--pack x --native-dense-gguf x --ple-gguf x --cut 20 --windows --measure-verify-layers",
                     "service options require --serve", errpath, "verify layer measurement in --windows");
     expect_rejected(probe, assets + " --serve --loopback 0 --measure-verify-layers",
@@ -288,6 +300,9 @@ int main(int argc, char** argv) {
             profile.string() + " --expert-swaps 4";
         for (const char* extra : {"", " --expert-swap-retain-heat", " --expert-swap-multi",
                                   " --expert-swap-retain-heat --expert-swap-multi",
+                                  " --coalesce-expert-dma", " --time-service --measure-verify-layers --measure-verify-dma",
+                                  " --pipeline-expert-dma", " --pipeline-expert-dma --time-service --measure-verify-layers --measure-verify-dma",
+                                  " --pipeline-expert-dma-query", " --pipeline-expert-dma-query --time-service --measure-verify-layers --measure-verify-dma",
                                   " --measure-verify-layers --time-service", " --reuse-checkpoint --pin-checkpoint-gdn"}) {
             const std::string args = positive + extra;
             const PositiveRun got = run_positive(probe, args, errpath);

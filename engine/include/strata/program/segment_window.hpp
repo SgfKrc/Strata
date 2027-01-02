@@ -39,7 +39,7 @@ public:
     // --measure-verify-layers: forward the opt-in switch and expose the per-source-layer arrays.
     // Off leaves the arrays empty, as the verifier never allocates them.
     void set_measure_verify_layers(bool on) { ver_.set_measure_verify_layers(on); }
-    void reset_verify_layer_timers() { ver_.reset_verify_layer_timers(); }
+    void reset_verify_layer_timers();
     const std::vector<double>& verify_layer_wait_ms() const { return ver_.verify_layer_wait_ms(); }
     const std::vector<double>& verify_layer_pool_ms() const { return ver_.verify_layer_pool_ms(); }
     void observe_first_moe(core::Verifier::FirstMoEObserver record) { ver_.observe_first_moe(std::move(record)); }
@@ -47,7 +47,8 @@ public:
         std::vector<int64_t> uploads;
         uint64_t bytes = 0, pinned = 0, gather_ns = 0;
     };
-    bool enable_expert_dma(std::string& err);
+    bool enable_expert_dma(std::string& err, ExpertDma mode = ExpertDma::Blobs, bool measure = false);
+    std::span<const core::VerifyDmaTotals> verify_dma_totals() const;
     const DmaStats* expert_dma() const;
     // Probe assertion over a completed run (counts by kind, no tail skip/refusal,
     // DMA groups agree and the full PCIe share). It is not a production invariant:

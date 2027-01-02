@@ -6,10 +6,54 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <vector>
 
 namespace strata::core {
+
+struct VerifyDmaStep {
+    using Time = std::chrono::steady_clock::time_point;
+    Time start{}, submitted{}, ready{}, waiting{}, rang{};
+    int copies = 0;
+    uint64_t interleave_ns = 0;
+
+    void record_submission(Time begin, Time end, int count) {
+        if (!copies) start = begin;
+        else interleave_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(begin - submitted).count();
+        submitted = end;
+        copies += count;
+    }
+};
+
+struct VerifyDmaTotals {
+    uint64_t active = 0, copies = 0, gather_ns = 0, submit_ns = 0, pending_ns = 0;
+    uint64_t active_wait_ns = 0, exposed_ns = 0, interleave_ns = 0;
+
+    bool add(const VerifyDmaStep& step, const VerifyDmaStep* next) {
+        using Time = VerifyDmaStep::Time;
+        if (step.waiting == Time{} || step.rang < step.waiting || step.copies < 0) return false;
+        if (!step.copies) return true;
+        if (step.start < step.rang || step.submitted < step.start || step.ready < step.submitted ||
+            (next && (next->waiting < step.submitted || next->rang < next->waiting || next->rang < step.ready)))
+            return false;
+        const auto ns = [](Time from, Time to) {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(to - from).count();
+        };
+        const auto span_ns = (uint64_t) ns(step.start, step.submitted);
+        if (step.interleave_ns > span_ns || (step.copies == 1 && step.interleave_ns)) return false;
+        ++active;
+        copies += step.copies;
+        submit_ns += span_ns - step.interleave_ns;
+        interleave_ns += step.interleave_ns;
+        pending_ns += ns(step.submitted, step.ready);
+        if (next) {
+            active_wait_ns += ns(next->waiting, next->rang);
+            exposed_ns += ns(next->waiting, std::max(next->waiting, step.ready));
+        }
+        return true;
+    }
+};
 
 /// Closed per-layer accumulator. The two vectors always share one length while enabled; a zero
 /// layer count or an explicit disable leaves both empty. add_wait/add_pool return false for an

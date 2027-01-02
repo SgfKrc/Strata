@@ -26,20 +26,35 @@ struct SegmentWindow::DmaSource final : core::ExpertSource {
     static constexpr auto width = core::kCompiledGeometry.n_expert_used;
     LayerSegment& seg;
     core::ExpertDispatch& dispatch;
+    core::Verifier& verifier;
     const core::GpuPlanSink sink;
     HandoffBuffer staging;
     DmaStats stats;
+    const ExpertDma mode;
+    std::vector<core::VerifyDmaTotals> timing;
     std::array<int32_t, width> experts;
     std::array<uint8_t*, width> blobs;
     int64_t current = -1;
     int count = 0;
 
-    DmaSource(LayerSegment& segment, core::ExpertDispatch& owner) : seg(segment), dispatch(owner), sink(*owner.plan) {}
+    DmaSource(LayerSegment& segment, core::ExpertDispatch& owner, core::Verifier& engine, ExpertDma policy)
+        : seg(segment), dispatch(owner), verifier(engine), sink(*owner.plan), mode(policy) {}
 
     void reject() {
         dispatch.failed = true;
         dispatch.fail = "window: incomplete expert DMA or invalid T=1 placement";
         dispatch.fail_layer = dispatch.layers;
+    }
+
+    bool gather(int64_t layer, int first, int groups) {
+        std::array<int32_t, width> layers;
+        std::fill_n(layers.begin(), groups, (int32_t) layer);
+        const auto start = std::chrono::steady_clock::now();
+        if (!seg.experts()->copy_blobs(layers.data(), experts.data() + first, blobs.data() + first, groups)) return false;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
+        stats.gather_ns += elapsed.count();
+        if (!timing.empty()) timing[layer - seg.layer_begin()].gather_ns += elapsed.count();
+        return true;
     }
 
     void begin_layer(int64_t layer, const int32_t* ids, int64_t entries) override {
@@ -48,21 +63,15 @@ struct SegmentWindow::DmaSource final : core::ExpertSource {
         if (entries != width || layer < seg.layer_begin() || layer >= seg.layer_end() ||
             dispatch.plan->staging_cap < width) return reject();
         const auto bytes = kernels::cpu::expert_layout().blob_bytes(layer);
-        std::array<int32_t, width> layers;
         for (int index = 0; index < width; ++index) {
             const auto expert = ids[index];
             if (expert < 0 || expert >= dispatch.n_expert) return reject();
             if (dispatch.host_res[layer * dispatch.n_expert + expert] >= 0) continue;
-            layers[count] = (int32_t) layer;
             experts[count] = expert;
             blobs[count] = reinterpret_cast<uint8_t*>(staging.host()) + count * bytes;
             ++count;
         }
-        if (count) {
-            const auto start = std::chrono::steady_clock::now();
-            if (!seg.experts()->copy_blobs(layers.data(), experts.data(), blobs.data(), count)) return reject();
-            stats.gather_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
-        }
+        if (count && !pipelined(mode) && !gather(layer, 0, count)) return reject();
         current = layer;
     }
 
@@ -96,8 +105,22 @@ struct SegmentWindow::DmaSource final : core::ExpertSource {
     }
     static void fetch(void* context, const uint8_t* const* src, int groups, size_t bytes) {
         auto& source = *static_cast<DmaSource*>(context);
-        source.sink.fetch(source.sink.ctx, src, groups, bytes);
-        if (!source.validate_fetch(src, groups, bytes)) return source.reject();
+        const bool valid = source.validate_fetch(src, groups, bytes);
+        if (pipelined(source.mode)) {
+            if (!valid) return source.reject();
+            const bool query = source.mode == ExpertDma::PipelinedQuery;
+            for (int slot = 0; slot < groups; ++slot) {
+                if (!source.gather(source.current, slot, 1) ||
+                    !source.verifier.stage_segment_expert(slot, src[slot], bytes, query))
+                    return source.reject();
+            }
+            source.sink.publish(source.sink.ctx);
+            source.sink.fetch(source.sink.ctx, src, 0, bytes);
+        } else if (valid && source.mode == ExpertDma::Coalesced && groups > 1)
+            source.sink.fetch(source.sink.ctx, src, 1, groups * bytes);
+        else
+            source.sink.fetch(source.sink.ctx, src, groups, bytes);
+        if (!valid) return source.reject();
         source.stats.uploads[source.current - source.seg.layer_begin()] += groups;
         source.stats.bytes += groups * bytes;
     }
@@ -185,7 +208,7 @@ bool SegmentWindow::init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int6
     return true;
 }
 
-bool SegmentWindow::enable_expert_dma(std::string& err) {
+bool SegmentWindow::enable_expert_dma(std::string& err, ExpertDma mode, bool measure) {
     const auto& layout = kernels::cpu::expert_layout();
     auto* plan = dispatch_.plan;
     if (!seg_ || !cursor_.idle() || adaptive_ || next_ || native_input_ || dma_ || dispatch_.experts ||
@@ -199,23 +222,37 @@ bool SegmentWindow::enable_expert_dma(std::string& err) {
 #if defined(STRATA_HAVE_Q4S)
     if (layout.sk) { err = "window: DMA requires layer-sized experts"; return false; }
 #endif
-    auto source = std::make_unique<DmaSource>(*seg_, dispatch_);
+    auto source = std::make_unique<DmaSource>(*seg_, dispatch_, ver_, mode);
     if (!source->staging.allocate(layout.max_blob / sizeof(float), DmaSource::width, err)) return false;
     source->stats.pinned = source->staging.bytes();
     source->stats.uploads.resize(seg_->layer_end() - seg_->layer_begin());
+    if (measure) {
+        if (!ver_.enable_segment_dma_timing(err)) return false;
+        source->timing.resize(source->stats.uploads.size());
+    }
     ver_.set_always_publish(true);
     ver_.set_no_pcie_share(false);
     ver_.set_pcie_mode(0);
     dispatch_.pcie_num = core::kPcieShareFull;
     dispatch_.src = source.get();
     plan->ctx = source.get();
-    plan->publish = DmaSource::publish;
+    plan->publish = pipelined(mode) ? nullptr : DmaSource::publish;
     plan->fetch = DmaSource::fetch;
     dma_ = std::move(source);
     return true;
 }
 
 const SegmentWindow::DmaStats* SegmentWindow::expert_dma() const { return dma_ ? &dma_->stats : nullptr; }
+
+void SegmentWindow::reset_verify_layer_timers() {
+    ver_.reset_verify_layer_timers();
+    if (dma_) std::fill(dma_->timing.begin(), dma_->timing.end(), core::VerifyDmaTotals{});
+}
+
+std::span<const core::VerifyDmaTotals> SegmentWindow::verify_dma_totals() const {
+    if (!dma_) return {};
+    return dma_->timing;
+}
 
 bool SegmentWindow::check_dispatch(int64_t windows, std::string& err) const {
     // Probe assertion over a completed run, not a production invariant: the production window only detects
@@ -455,6 +492,14 @@ bool SegmentWindow::verify(int64_t pos, std::span<const int32_t> tokens, std::sp
         if (adaptive_) prewindow_usage_ = dispatch_.usage;
         if (!input.empty()) std::memmove(seg_->handoff().host(), input.data(), input.size_bytes());
         if (!ver_.run((int) tokens.size(), tokens.data(), pos, serve, &dispatch_, predictions.data(), err)) return false;
+        const auto& steps = ver_.segment_dma_steps();
+        for (size_t index = 0; index < steps.size(); ++index) {
+            const auto* successor = index + 1 < steps.size() ? &steps[index + 1] : nullptr;
+            if (!dma_->timing[index].add(steps[index], successor)) {
+                err = "window: inconsistent expert DMA timestamps";
+                return false;
+            }
+        }
         if (ver_.nonfinite_row() >= 0) { err = "window: non-finite logits"; return false; }
         if (!ver_.commit_deferred()) { err = "window: unexpected self-commit"; return false; }
         if (dispatch_.failed || (next_ && next_->dispatch_.failed)) {

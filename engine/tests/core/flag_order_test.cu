@@ -54,10 +54,13 @@ static int run_device(int dev) {
     CK(cudaHostGetDevicePointer((void**) &staging_d, (void*) staging_h, 0));
     CK(cudaHostGetDevicePointer((void**) &seen_d, (void*) seen_h, 0));
     FlagRaise slots[4] = {};
+    std::chrono::steady_clock::time_point ready{};
+    slots[0].ready = &ready;
     SlowCopy c0{staging_h, 0xAAu, 150};
 
     // 1. nonempty plan (layer 0) followed by an empty plan (layer 1) while the copy is delayed
     *flag_h = 0; *staging_h = 0; *seen_h = 0;
+    const auto started = std::chrono::steady_clock::now();
     CK(cudaLaunchHostFunc(copy, slow_copy, &c0));                                // layer 0's upload, in flight
     CK(raise_flag_b_ordered(true, copy, &slots[0], (uint32_t*) flag_h, 1));      // its completion flag (non-empty plan)
     CK(raise_flag_b_ordered(true, copy, &slots[1], (uint32_t*) flag_h, 2));      // layer 1: empty plan, same copy stream
@@ -67,6 +70,8 @@ static int run_device(int dev) {
     CHECK(rd(seen_h) == 0xAAu);                                                  // the consumer saw the final writer's bytes
     CK(cudaStreamSynchronize(copy));
     CHECK(rd(flag_h) == 2);
+    CHECK(ready >= started + std::chrono::milliseconds(c0.ms) && ready <= std::chrono::steady_clock::now());
+    slots[0].ready = nullptr;
 
     // 2. the negative control: a direct raise (the old empty-plan path) does release the consumer early
     *flag_h = 0; *staging_h = 0; *seen_h = 0;

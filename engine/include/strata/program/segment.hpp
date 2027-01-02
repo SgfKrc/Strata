@@ -36,6 +36,12 @@ class NativeHead;
 
 namespace strata::program {
 
+enum class ExpertDma { Blobs, Coalesced, Pipelined, PipelinedQuery };
+
+constexpr bool pipelined(ExpertDma mode) {
+    return mode == ExpertDma::Pipelined || mode == ExpertDma::PipelinedQuery;
+}
+
 // A segment must retain its graph inputs until the caller decides the prefix.
 // Verifier::run alone can overwrite them, and Verifier::commit can replay twice.
 class WindowCursor {

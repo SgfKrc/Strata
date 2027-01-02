@@ -29,6 +29,7 @@ namespace parity = strata::program::parity;
 using strata::prefill::Prefill;
 using strata::prefill::PrefillDiag;
 using strata::program::LayerSegment;
+using strata::program::ExpertDma;
 using strata::program::SegmentOptions;
 using parity::fail;
 using parity::Result;
@@ -74,9 +75,10 @@ void usage() {
                          "--super N [--tail-super N] [--frame-bytes N] [--fragment-fault duplicate|missing|cancel|retry "
                          "| --recover clean|reconnect|cancel-first|cancel] | "
                          "--serve [--super N [--tail-super N] [--frame-bytes N] | "
-                         "--expert-pcie [--expert-slots N --expert-profile PATH "
+                         "--expert-pcie [--coalesce-expert-dma | --pipeline-expert-dma | --pipeline-expert-dma-query] "
+                         "[--expert-slots N --expert-profile PATH "
                          "[--expert-swaps N [--expert-swap-retain-heat] [--expert-swap-multi]]]] [--eos-ids IDS] "
-                         "[--measure-prefill] [--measure-snapshot] [--time-service [--measure-verify-layers]] [--defer-state-checks] [--fast-snapshot-crc] "
+                         "[--measure-prefill] [--measure-snapshot] [--time-service [--measure-verify-layers [--measure-verify-dma]]] [--defer-state-checks] [--fast-snapshot-crc] "
                          "[--reuse-checkpoint [--pin-checkpoint-gdn]] [--snapshot-views] [--overlap-snapshot-check [--async-checkpoint-gdn]] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
 }
@@ -106,6 +108,14 @@ void parse_arguments(int argc, char** argv, Options& o, std::string& profile, st
         if (key == "--measure-snapshot") { o.service.measure_snapshot = true; continue; }
         if (key == "--time-service") { o.service.time_service = true; continue; }
         if (key == "--measure-verify-layers") { o.service.measure_verify_layers = true; continue; }
+        if (key == "--measure-verify-dma") { o.service.measure_verify_dma = true; continue; }
+        if (key == "--coalesce-expert-dma" || key == "--pipeline-expert-dma" || key == "--pipeline-expert-dma-query") {
+            if (o.service.expert_dma != ExpertDma::Blobs) throw std::invalid_argument("choose one expert DMA mode");
+            if (key == "--coalesce-expert-dma") o.service.expert_dma = ExpertDma::Coalesced;
+            else if (key == "--pipeline-expert-dma") o.service.expert_dma = ExpertDma::Pipelined;
+            else o.service.expert_dma = ExpertDma::PipelinedQuery;
+            continue;
+        }
         if (key == "--defer-state-checks") { o.service.defer_checks = true; continue; }
         if (key == "--fast-snapshot-crc") { o.service.fast_snapshot_crc = true; continue; }
         if (key == "--reuse-checkpoint") { o.service.reuse_checkpoint = true; continue; }
@@ -210,6 +220,10 @@ void validate_serve(Options& o, int64_t n, const std::string& profile) {
         throw std::invalid_argument("--serve needs --loopback and reads GEN requests instead of probe cases");
     const auto* dump = std::getenv("STRATA_ROUTE_DUMP");
     const bool gpu_service = o.serve && o.host.pcie;
+    if (o.service.measure_verify_dma && (!gpu_service || !o.service.measure_verify_layers))
+        throw std::invalid_argument("--measure-verify-dma requires --serve --expert-pcie --measure-verify-layers");
+    if (o.service.expert_dma != ExpertDma::Blobs && !gpu_service)
+        throw std::invalid_argument("expert DMA mode requires --serve --expert-pcie");
     if (gpu_service && (network || dump || o.host.time_experts || o.host.trace_experts || o.host.repeat_experts))
         throw std::invalid_argument("GPU expert service requires ordinary chunks without window diagnostics");
     if (o.host.pcie && !gpu_service && (!o.windows || !o.slots || o.host.loan || o.host.parity))

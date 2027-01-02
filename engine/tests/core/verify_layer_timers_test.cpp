@@ -24,7 +24,47 @@ static bool clear_and_disabled(const VerifyLayerTimers& t) {
     return !t.enabled && t.wait_ms.empty() && t.pool_ms.empty();
 }
 
+static void check_dma() {
+    using strata::core::VerifyDmaStep;
+    using strata::core::VerifyDmaTotals;
+    using namespace std::chrono_literals;
+    const auto base = VerifyDmaStep::Time{} + 1s;
+    VerifyDmaTotals totals;
+    VerifyDmaStep step{base + 10us, base + 13us, base + 40us, base, base + 5us, 3};
+    VerifyDmaStep next;
+    next.waiting = base + 20us;
+    next.rang = base + 50us;
+    expect(totals.add(step, &next) && totals.active == 1 && totals.copies == 3 && totals.submit_ns == 3000 &&
+           totals.pending_ns == 27000 && totals.exposed_ns == 20000 && totals.active_wait_ns == 30000,
+           "only the part after the next wait begins is exposed");
+    step.ready = base + 15us;
+    expect(totals.add(step, &next) && totals.exposed_ns == 20000 && totals.active_wait_ns == 60000,
+           "completion during host work is hidden");
+    expect(totals.add(step, nullptr) && totals.active == 3 && totals.pending_ns == 31000 &&
+           totals.exposed_ns == 20000 && totals.active_wait_ns == 60000, "no edge after a segment's last layer");
+    expect(totals.add(next, nullptr) && totals.active == 3, "no upload for an all-hit layer");
+    step.ready = next.rang + 1us;
+    expect(!totals.add(step, &next), "reject a completion past the next doorbell");
+    step.ready = {};
+    expect(!totals.add(step, nullptr) && !totals.add({}, nullptr) && totals.active == 3,
+           "missing callback or missing layer fails without counting it");
+    VerifyDmaStep piped;
+    piped.waiting = base;
+    piped.rang = base + 5us;
+    piped.record_submission(base + 6us, base + 8us, 1);
+    piped.record_submission(base + 10us, base + 12us, 1);
+    piped.record_submission(base + 15us, base + 16us, 1);
+    piped.ready = base + 40us;
+    VerifyDmaTotals combined;
+    expect(combined.add(piped, &next) && combined.copies == 3 && combined.active == 1 &&
+           combined.submit_ns == 5000 && combined.interleave_ns == 5000 && combined.pending_ns == 24000 &&
+           combined.exposed_ns == 20000, "exclude intervening gathers and time pending after the last submission");
+    piped.interleave_ns = 10001;
+    expect(!combined.add(piped, &next) && combined.copies == 3, "reject impossible interleave time before accumulating");
+}
+
 int main() {
+    check_dma();
     VerifyLayerTimers t;
     expect(clear_and_disabled(t), "fresh helper is disabled and unallocated");
     expect(t.add_wait(-1, 5.0) && t.add_pool(3, 7.0) && clear_and_disabled(t),

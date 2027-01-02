@@ -651,6 +651,9 @@ public:
     /// (report converts with *1e6 and truncates).
     void set_measure_verify_layers(bool on);
     void reset_verify_layer_timers();
+    bool enable_segment_dma_timing(std::string& error);
+    bool stage_segment_expert(int slot, const uint8_t* src, size_t bytes, bool query);
+    const std::vector<VerifyDmaStep>& segment_dma_steps() const { return dma_steps_; }
     const std::vector<double>& verify_layer_wait_ms() const { return layer_timers_.wait_ms; }
     const std::vector<double>& verify_layer_pool_ms() const { return layer_timers_.pool_ms; }
     /// STRATA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
@@ -666,6 +669,7 @@ private:
     void add_layer_pool(int64_t layer, double ms);
     bool measure_layers_ = false;
     VerifyLayerTimers layer_timers_;
+    std::vector<VerifyDmaStep> dma_steps_;
     const GreenPartition* green_ = nullptr;
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
@@ -1106,6 +1110,7 @@ private:
     FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
 #endif
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
+    void enqueue_expert_dma(const uint8_t* const* src, int count, size_t bytes, int first);
     static void raise_flag(uint32_t* flag, uint32_t value);
     /// Flag B for `want`, behind every copy queued on copy_ (an empty plan must not overtake an earlier layer's DMA).
     void raise_flag_b_ordered(uint32_t want);

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strata/program/segment.hpp"
+
 #include <charconv>
 #include <cstdint>
 #include <istream>
@@ -35,6 +37,8 @@ struct Options {
     // pool is the ms_pool / host mapping); accepted only with --serve --time-service, off by
     // default, and absent from the report unless enabled.
     bool measure_verify_layers = false;
+    bool measure_verify_dma = false;
+    ExpertDma expert_dma = ExpertDma::Blobs;
     // Fixed-GPU service swap-in (explicit opt-in): per-round same-layer swap limit; 0 keeps the
     // static service byte-for-byte. The cache slots are a process-lifetime resource; only the
     // heat table (dispatch_.usage) is per request unless swap_retain_heat is set.
