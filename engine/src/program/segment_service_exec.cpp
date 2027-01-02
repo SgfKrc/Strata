@@ -71,6 +71,7 @@ void Stage::reset() {
     base_state = saved_crc = 0;
     commits = chunks = cancels = timeouts = 0;
     state_checks = state_check_ns = client_ack_ns = 0;
+    verify_ns = commit_ns = 0;
     fit = uploads = 0;
     prefill_bytes = 0;
     layer_flow.clear();
@@ -88,6 +89,7 @@ uint64_t Stage::digest(bool before_window) {
     core::SessionIdentityBuilder state(prefix(history));
     SnapshotCapture target{saved, reuse_checkpoint, before_window && snapshot_views ? &state : nullptr,
                            &snapshot_kv};
+    if (before_window && measure_snapshot) target.detail = &snapshot.detail;
     const auto reading = Clock::now();
     Result got(0, 1, 1, false);
     check(capture(segment, history, got, err, before_window ? &target : nullptr), err);
@@ -105,6 +107,9 @@ uint64_t Stage::digest(bool before_window) {
         snapshot.hash_ns += elapsed_ns(started, reading) + target.hash_ns + elapsed_ns(captured, hashed);
         snapshot.copy_bytes += target.copy_bytes;
         snapshot.view_bytes += target.view_bytes;
+        if (target.detail) {
+            for (const auto* field : checkpoint_fields(saved)) target.detail->checkpoint_bytes += field->size();
+        }
     }
     return value;
 }
@@ -125,7 +130,9 @@ void Stage::verify(const Tokens& ids, std::span<const float> input, std::span<in
         snapshot.trace.u64("state", base_state);
         snapshot.trace.u64("crc", saved_crc);
     }
+    const auto started = time_service ? Clock::now() : Clock::time_point{};
     check(window.verify(history.size(), ids, input, predictions, err), err);
+    if (time_service) verify_ns += elapsed_ns(started);
 }
 
 void Stage::cancel() {
@@ -249,10 +256,16 @@ void Stage::begin_windows() {
         if (gpu) check(window.enable_expert_dma(err), err);
         initialized = true;
     }
+    if (time_service) {
+        wait_start_ms = window.layer_wait_ms();
+        host_start_ms = window.layer_host_ms();
+    }
 }
 
 void Stage::commit(const Tokens& ids, uint32_t keep, Result* got) {
+    const auto started = time_service ? Clock::now() : Clock::time_point{};
     check(window.commit(history.size(), keep, err), err);
+    if (time_service) commit_ns += elapsed_ns(started);
     history.insert(history.end(), ids.begin(), ids.begin() + keep);
     require(window.position() == (int64_t) history.size(), "wrong commit position");
     if (got) check(capture(segment, history, *got, err), err);

@@ -29,6 +29,8 @@ public:
     bool init(LayerSegment& seg, kernels::cpu::ExpertPool& pool, int64_t pos, std::string& err,
               const HandoffBuffer* native_input = nullptr, const core::ExpertCache* cache = nullptr, int64_t refills = 0);
     const core::ExpertDispatch& dispatch() const { return dispatch_; }
+    double layer_wait_ms() const { return ver_.ms_wait; }
+    double layer_host_ms() const { return ver_.ms_pool; }
     void observe_first_moe(core::Verifier::FirstMoEObserver record) { ver_.observe_first_moe(std::move(record)); }
     struct DmaStats {
         std::vector<int64_t> uploads;

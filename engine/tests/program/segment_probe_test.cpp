@@ -156,6 +156,8 @@ static void check_stream_kv() {
     for (int n : {1, 3, 4, 5, 7, 8, 2047, 2048, 2049}) {
         SessionIdentityBuilder expected(77), streamed(77), wrong(77);
         parity::SnapshotCapture target{saved, true, &streamed};
+        parity::SnapshotReadStats detail;
+        target.detail = &detail;
         bool ok = true;
         for (int64_t layer : {4, 8}) {
             strata::core::ConversationKv kv;
@@ -188,11 +190,15 @@ static void check_stream_kv() {
                "streamed KV hash equals live_kv+observe for K/V/pooled in layer order");
         expect(target.view_bytes == 0 && target.copy_bytes == 0 && target.copy_ns == 0,
                "streamed KV does not enter checkpoint copy/view accounting");
+        expect(detail.kv_live_bytes == 2 * 2 * (size_t) n * 2 * 3 * sizeof(uint16_t),
+               "two layers of streamed K and V exclude page padding and pooled rows");
         expect(wrong.digest() != expected.digest(), "K/V/pooled tag order changes the digest");
     }
     strata::core::ConversationCheckpoint saved2;
     SessionIdentityBuilder direct2(1);
     parity::SnapshotCapture target{saved2, true, &direct2};
+    parity::SnapshotReadStats detail;
+    target.detail = &detail;
     strata::core::ConversationKv broken;
     broken.page_size = 4; broken.heads = 2; broken.head_dim = 3; broken.cells = 4; broken.pooled_rows = 2;
     broken.idx_dim = 2;
@@ -200,6 +206,7 @@ static void check_stream_kv() {
     fill_buffer(broken.v, (size_t) broken.cells * broken.heads * broken.head_dim * 2, 2);
     fill_buffer(broken.pooled, (size_t) broken.pooled_rows * broken.idx_dim * 4, 3);
     expect(!target.stream_kv(4, broken, 1, err), "streamed KV rejects a truncated KV pool");
+    expect(!detail.kv_live_bytes, "invalid KV contributes no live bytes");
 }
 static void check_kv_buffer_reuse() {
     strata::core::ConversationKv reused;

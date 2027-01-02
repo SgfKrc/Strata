@@ -31,6 +31,19 @@ void print_timing(const ServiceTiming& timing) {
     std::printf("]");
 }
 
+void print_snapshot_read(const SnapshotReadStats& stats) {
+    std::printf(",\"snapshot_prep_ns\":%llu,\"snapshot_save_ns\":%llu,\"snapshot_join_ns\":%llu,"
+                "\"snapshot_validate_ns\":%llu,\"snapshot_kv_save_ns\":%llu,\"snapshot_live_kv_ns\":%llu,"
+                "\"snapshot_pooled_ns\":%llu,\"snapshot_checkpoint_bytes\":%llu,\"snapshot_kv_read_bytes\":%llu,"
+                "\"snapshot_kv_live_bytes\":%llu,\"snapshot_pooled_bytes\":%llu",
+                (unsigned long long) stats.prep_ns, (unsigned long long) stats.save_ns,
+                (unsigned long long) stats.join_ns, (unsigned long long) stats.validate_ns,
+                (unsigned long long) stats.kv_save_ns, (unsigned long long) stats.live_kv_ns,
+                (unsigned long long) stats.pooled_ns, (unsigned long long) stats.checkpoint_bytes,
+                (unsigned long long) stats.kv_read_bytes, (unsigned long long) stats.kv_live_bytes,
+                (unsigned long long) stats.pooled_bytes);
+}
+
 void print_layer_report(const Stage& stage, const Plan& plan, const Channel& channel) {
     std::printf(",\"super\":%u,\"frame\":%u,\"fit\":%lld,\"uploads\":%lld,\"fragments\":%u,\"payload\":%llu,"
                 "\"interrupted_pos\":%llu,\"interrupted_rows\":%llu",
@@ -70,6 +83,12 @@ void print_done(const Stage& stage, const Plan& plan, const Channel& channel, un
                 (unsigned long long) stage.state_checks, (unsigned long long) stage.state_check_ns);
     if (plan.service_cap || stage.measure_prefill) print_layer_report(stage, plan, channel);
     if (stage.gpu) stage.gpu->report(plan, stage.segment, channel.epoch == 1);
+    if (stage.time_service) {
+        std::printf(",\"verify_ns\":%llu,\"commit_ns\":%llu,\"layer_wait_ns\":%llu,\"layer_host_ns\":%llu",
+                    (unsigned long long) stage.verify_ns, (unsigned long long) stage.commit_ns,
+                    (unsigned long long) ((stage.window.layer_wait_ms() - stage.wait_start_ms) * 1e6),
+                    (unsigned long long) ((stage.window.layer_host_ms() - stage.host_start_ms) * 1e6));
+    }
     if (timing) print_timing(*timing);
     if (finish) std::printf(",\"finish\":\"%s\",\"cursor\":%zu,\"client_ack_ns\":%llu",
                             finish, cursor, (unsigned long long) stage.client_ack_ns);
@@ -83,6 +102,7 @@ void print_done(const Stage& stage, const Plan& plan, const Channel& channel, un
                      (unsigned long long) stage.snapshot.crc_bytes, (unsigned long long) stage.snapshot.trace.digest(),
                      stage.snapshot_crc == crc32c ? "scalar" : "sse42", stage.snapshot.reuses,
                      (unsigned long long) stage.snapshot.copy_bytes, (unsigned long long) stage.snapshot.view_bytes);
+    if (!finish && stage.measure_snapshot) print_snapshot_read(stage.snapshot.detail);
     std::puts("}");
     require(std::fflush(stdout) == 0, "service output failed");
 }
@@ -699,12 +719,14 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
     Stage stage;
     bind_layer_hooks(stage, !layer && options.measure_prefill ? &ordinary : layer);
     stage.measure_prefill = options.measure_prefill;
+    stage.time_service = options.time_service;
     stage.state_tracking = serving || !scenario.empty();
     stage.capture_checkpoint = !scenario.empty() || (serving && !port);
     if (!port) {
         stage.snapshot_crc = service::snapshot_crc(options.fast_snapshot_crc);
         stage.reuse_checkpoint = options.reuse_checkpoint;
         stage.snapshot_views = options.snapshot_views;
+        stage.measure_snapshot = options.measure_snapshot;
     }
     p.model = stage.open(base, cut, !port);
     if (gpu_experts) {

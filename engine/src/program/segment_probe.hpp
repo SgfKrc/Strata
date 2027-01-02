@@ -68,6 +68,12 @@ inline void observe(core::SessionIdentityBuilder& digest, const Tensor& tensor) 
     observe(digest, tensor.layer, tensor.name, tensor.bytes);
 }
 
+struct SnapshotReadStats {
+    uint64_t prep_ns = 0, save_ns = 0, join_ns = 0, validate_ns = 0;
+    uint64_t kv_save_ns = 0, live_kv_ns = 0, pooled_ns = 0;
+    uint64_t checkpoint_bytes = 0, kv_read_bytes = 0, kv_live_bytes = 0, pooled_bytes = 0;
+};
+
 struct SnapshotCapture {
     core::ConversationCheckpoint& saved;
     bool reuse;
@@ -76,6 +82,7 @@ struct SnapshotCapture {
     // Per-QSA-layer persistent K/V buffers owned by the Stage across windows; nullptr keeps
     // capture()'s local ConversationKv (F02/F03 and state-check paths).
     std::vector<core::ConversationKv>* reuse_kv = nullptr;
+    SnapshotReadStats* detail = nullptr;
 
     // Explicit (the timing counters must not be filled from a positional initializer).
     SnapshotCapture(core::ConversationCheckpoint& saved_, bool reuse_, core::SessionIdentityBuilder* direct_,
@@ -83,14 +90,14 @@ struct SnapshotCapture {
         : saved(saved_), reuse(reuse_), direct(direct_), reuse_kv(reuse_kv_) {}
 
     // Direct hash of one QSA layer's live K/V and pooled bytes: the same fields, tags and order
-    // as observe_kv() over materialized tensors (i64 layer, then K, V, pooled), read straight
+    // as observe() over materialized tensors (i64 layer, then K, V, pooled), read straight
     // from the saved buffers. Only the hash time is accounted; view_bytes stays capture_field-only.
     bool stream_kv(int64_t layer, const core::ConversationKv& kv, int64_t n, std::string& err) {
         if (!direct || n <= 0) return true;
         const auto started = Clock::now();
         LiveKvSpan k_span, v_span;
         bool ok = live_kv_geometry(kv.k, kv, n, k_span, err) && live_kv_geometry(kv.v, kv, n, v_span, err);
-        const uint64_t kv_bytes = (uint64_t) n * (uint64_t) kv.heads * (k_span.row ? k_span.row : 0);
+        const uint64_t kv_bytes = (uint64_t) n * (uint64_t) kv.heads * k_span.row;
         const uint64_t pooled = kv.pooled.size();
         auto field = [&](const char* name, uint64_t length, auto&& deliver) {
             direct->i64("layer", layer);
@@ -119,15 +126,9 @@ struct SnapshotCapture {
                      });
                  });
         if (!ok && err.empty()) err = "streamed KV hash failed";
+        if (ok && detail) detail->kv_live_bytes += 2 * kv_bytes;
         hash_ns += elapsed_ns(started);
         return ok;
-    }
-
-    void observe_kv(std::span<const Tensor> tensors) {
-        if (!direct) return;
-        const auto started = Clock::now();
-        for (const auto& tensor : tensors) observe(*direct, tensor);
-        hash_ns += elapsed_ns(started);
     }
 };
 

@@ -22,6 +22,7 @@ struct Options {
     // from the passive observer. Layer-flow verification belongs to --super / explicit checks.
     // Window timing (service_ns/close_ns/window_ns) is controlled by time_service only.
     bool measure_prefill = false;
+    bool measure_snapshot = false;
     bool time_service = false;
 };
 

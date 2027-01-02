@@ -19,6 +19,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace {
 namespace core = strata::core;
@@ -72,7 +73,7 @@ void usage() {
                          "| --recover clean|reconnect|cancel-first|cancel] | "
                          "--serve [--super N [--tail-super N] [--frame-bytes N] | "
                          "--expert-pcie [--expert-slots N --expert-profile PATH]] [--eos-ids IDS] "
-                         "[--measure-prefill] [--time-service] [--defer-state-checks] [--fast-snapshot-crc] "
+                         "[--measure-prefill] [--measure-snapshot] [--time-service] [--defer-state-checks] [--fast-snapshot-crc] "
                          "[--reuse-checkpoint] [--snapshot-views] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
 }
@@ -97,6 +98,7 @@ void parse_arguments(int argc, char** argv, Options& o, std::string& profile, st
         if (key == "--pin-experts") { o.host.pin_experts = true; continue; }
         if (key == "--serve") { o.serve = true; continue; }
         if (key == "--measure-prefill") { o.service.measure_prefill = true; continue; }
+        if (key == "--measure-snapshot") { o.service.measure_snapshot = true; continue; }
         if (key == "--time-service") { o.service.time_service = true; continue; }
         if (key == "--defer-state-checks") { o.service.defer_checks = true; continue; }
         if (key == "--fast-snapshot-crc") { o.service.fast_snapshot_crc = true; continue; }
@@ -184,7 +186,7 @@ void validate_serve(Options& o, int64_t n) {
         throw std::invalid_argument("fragment options require layer-major loopback without fallback");
     if (!o.serve && (!o.service.eos.empty() || o.service.defer_checks || o.service.fast_snapshot_crc ||
                      o.service.reuse_checkpoint || o.service.snapshot_views || o.service.measure_prefill ||
-                     o.service.time_service || o.service_fault != parity::ServiceFault::None))
+                     o.service.measure_snapshot || o.service.time_service || o.service_fault != parity::ServiceFault::None))
         throw std::invalid_argument("service options require --serve");
     if (o.serve && (o.port < 0 || n >= 0 || !o.ids.empty() || !o.scenario.empty()))
         throw std::invalid_argument("--serve needs --loopback and reads GEN requests instead of probe cases");
@@ -383,6 +385,12 @@ RowObserver record(Rows& rows, int64_t base) {
 // the spare QSA of a GDN-only range and the unused PLE allocation on the tail.
 bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, std::string& err,
              SnapshotCapture* snapshot) {
+    auto* detail = snapshot ? snapshot->detail : nullptr;
+    auto started = detail ? Clock::now() : Clock::time_point{};
+    auto lap = [&started] {
+        const auto now = Clock::now();
+        return elapsed_ns(std::exchange(started, now), now);
+    };
     const auto& g = seg.geometry();
     const auto& ss = seg.session();
     const int64_t n = (int64_t) ids.size();
@@ -398,9 +406,13 @@ bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, st
     // capture loop's qi.  F02/F03 and state checks pass no snapshot and keep the local buffer.
     auto* reuse_kv = snapshot ? snapshot->reuse_kv : nullptr;
     if (reuse_kv && reuse_kv->size() != (size_t) ss.qsa_alloc) reuse_kv->resize((size_t) ss.qsa_alloc);
+    if (detail) detail->prep_ns += lap();
     const bool saved = core::conversation_checkpoint_save(cp, ss, g, err);
+    if (detail) detail->save_ns += lap();
     if (!core::conversation_checkpoint_join(cp.gdn.data())) return fail(err, "checkpoint copy failed");
+    if (detail) detail->join_ns += lap();
     if (!saved || !core::conversation_checkpoint_validate(cp, ss, g, err)) return false;
+    if (detail) detail->validate_ns += lap();
     size_t gi = 0, qi = 0;
     for (int64_t l = seg.layer_begin(); l < seg.layer_end(); ++l) {
         auto add = [&](const char* name, const uint8_t* p, size_t len) {
@@ -426,25 +438,34 @@ bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, st
         core::ConversationKv local_kv;
         core::ConversationKv& kv = reuse_kv ? (*reuse_kv)[qi] : local_kv;
         if (n) {
+            if (detail) started = Clock::now();
             if (!core::conversation_kv_save(kv, st, g, n, true, err)) return false;
+            if (detail) detail->kv_save_ns += lap();
             // A persistent image enters reuse only after the saved layout and part sizes match the
             // geometry this window expects; a mismatch drops the entry and fails closed.
             if (reuse_kv && !core::conversation_kv_validate(kv, st, g, n, true, err)) {
                 (*reuse_kv)[qi] = {};
                 return false;
             }
+            if (detail) {
+                detail->validate_ns += lap();
+                detail->kv_read_bytes += kv.k.size() + kv.v.size() + kv.pooled.size();
+                detail->pooled_bytes += kv.pooled.size();
+            }
             if (snapshot && snapshot->direct) {
                 // snapshot-views: hash live K/V/pooled straight from the saved buffers, no host tensors.
                 if (!snapshot->stream_kv(l, kv, n, err)) return false;
             } else {
-                const auto first = out.state.size();
+                if (detail) started = Clock::now();
                 for (const auto* pool : {&kv.k, &kv.v}) {
                     out.state.push_back({l, pool == &kv.k ? "K" : "V", {}});
                     if (!parity::live_kv(*pool, kv, n, out.state.back().bytes, err)) return false;
+                    if (detail) detail->kv_live_bytes += out.state.back().bytes.size();
                 }
+                if (detail) detail->live_kv_ns += lap();
                 out.state.push_back({l, "pooled", std::vector<uint8_t>(kv.pooled.size())});
                 if (!kv.pooled.read(out.state.back().bytes.data(), 0, kv.pooled.size())) return fail(err, "missing pooled rows");
-                if (snapshot) snapshot->observe_kv(std::span(out.state).subspan(first));
+                if (detail) detail->pooled_ns += lap();
             }
         }
         add("tail", cp.tails.data() + qi * z.tail, z.tail);

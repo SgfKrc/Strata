@@ -57,6 +57,7 @@ inline uint32_t checksum(const core::ConversationCheckpoint& saved, decltype(&cr
 }
 
 struct SnapshotStats {
+    SnapshotReadStats detail;
     unsigned count = 0, reuses = 0;
     uint64_t copy_bytes = 0, view_bytes = 0;
     uint64_t total_ns = 0, read_ns = 0, copy_ns = 0, hash_ns = 0, crc_ns = 0, crc_bytes = 0;
@@ -114,7 +115,9 @@ struct Stage {
     std::unique_ptr<Prefill> prompt;
     History history;
     std::vector<prefill::LmLayer> trace;
-    bool measure_prefill = false;
+    bool measure_prefill = false, measure_snapshot = false, time_service = false;
+    uint64_t verify_ns = 0, commit_ns = 0;
+    double wait_start_ms = 0, host_start_ms = 0;
     uint64_t prefill_bytes = 0;
     std::vector<std::pair<size_t, uint64_t>> layer_flow;
     int64_t fit = 0, uploads = 0;
