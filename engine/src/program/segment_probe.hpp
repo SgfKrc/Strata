@@ -76,6 +76,62 @@ struct SnapshotReadStats {
 
 class CheckpointGdnPin;
 
+// One deferred snapshot-views hash step, recorded while capture() fills the host snapshot.
+// Field steps reproduce observe() over (layer, name, bytes); KV steps reproduce stream_kv()
+// over one QSA layer's saved K/V/pooled buffers. The data pointers stay read-only until the
+// owning Stage joins the checker.
+struct SnapshotHashOp {
+    bool streamed_kv = false;
+    int64_t layer = 0;
+    const char* name = nullptr;
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    const core::ConversationKv* kv = nullptr;
+    int64_t n = 0;
+};
+
+// Direct hash of one QSA layer's live K/V and pooled bytes: the same fields, tags and order
+// as observe() over materialized tensors (i64 layer, then K, V, pooled), read straight
+// from the saved buffers. Shared by the synchronous --snapshot-views path and the deferred
+// --overlap-snapshot-check worker.
+inline bool hash_snapshot_kv(core::SessionIdentityBuilder& direct, int64_t layer,
+                             const core::ConversationKv& kv, int64_t n, std::string& err,
+                             uint64_t* live_bytes = nullptr) {
+    LiveKvSpan k_span, v_span;
+    bool ok = live_kv_geometry(kv.k, kv, n, k_span, err) && live_kv_geometry(kv.v, kv, n, v_span, err);
+    const uint64_t kv_bytes = (uint64_t) n * (uint64_t) kv.heads * k_span.row;
+    const uint64_t pooled = kv.pooled.size();
+    auto field = [&](const char* name, uint64_t length, auto&& deliver) {
+        direct.i64("layer", layer);
+        if (!direct.bytes_stream(name, length, [&](const core::SessionIdentityBuilder::ByteSink& sink) {
+                return deliver(sink);
+            })) {
+            if (err.empty()) err = std::string("incomplete streamed ") + name + " field";
+            return false;
+        }
+        return true;
+    };
+    if (ok)
+        ok = field("K", kv_bytes, [&](const core::SessionIdentityBuilder::ByteSink& sink) {
+                 return visit_live_kv(kv.k, kv, k_span, [&](const uint8_t* p, size_t size) {
+                     return sink(p, size);
+                 }, err);
+             }) &&
+             field("V", kv_bytes, [&](const core::SessionIdentityBuilder::ByteSink& sink) {
+                 return visit_live_kv(kv.v, kv, v_span, [&](const uint8_t* p, size_t size) {
+                     return sink(p, size);
+                 }, err);
+             }) &&
+             field("pooled", pooled, [&](const core::SessionIdentityBuilder::ByteSink& sink) {
+                 return kv.pooled.visit(0, (size_t) pooled, [&](const uint8_t* p, size_t size, size_t) {
+                     return sink(p, size);
+                 });
+             });
+    if (!ok && err.empty()) err = "streamed KV hash failed";
+    if (ok && live_bytes) *live_bytes += 2 * kv_bytes;
+    return ok;
+}
+
 struct SnapshotCapture {
     core::ConversationCheckpoint& saved;
     bool reuse;
@@ -86,6 +142,8 @@ struct SnapshotCapture {
     std::vector<core::ConversationKv>* reuse_kv = nullptr;
     SnapshotReadStats* detail = nullptr;
     CheckpointGdnPin* gdn_pin = nullptr;
+    // Non-null: record hash steps here and leave all hashing to the caller's worker.
+    std::vector<SnapshotHashOp>* deferred = nullptr;
 
     // Explicit (the timing counters must not be filled from a positional initializer).
     SnapshotCapture(core::ConversationCheckpoint& saved_, bool reuse_, core::SessionIdentityBuilder* direct_,
@@ -98,38 +156,9 @@ struct SnapshotCapture {
     bool stream_kv(int64_t layer, const core::ConversationKv& kv, int64_t n, std::string& err) {
         if (!direct || n <= 0) return true;
         const auto started = Clock::now();
-        LiveKvSpan k_span, v_span;
-        bool ok = live_kv_geometry(kv.k, kv, n, k_span, err) && live_kv_geometry(kv.v, kv, n, v_span, err);
-        const uint64_t kv_bytes = (uint64_t) n * (uint64_t) kv.heads * k_span.row;
-        const uint64_t pooled = kv.pooled.size();
-        auto field = [&](const char* name, uint64_t length, auto&& deliver) {
-            direct->i64("layer", layer);
-            if (!direct->bytes_stream(name, length, [&](const core::SessionIdentityBuilder::ByteSink& sink) {
-                    return deliver(sink);
-                })) {
-                if (err.empty()) err = std::string("incomplete streamed ") + name + " field";
-                return false;
-            }
-            return true;
-        };
-        if (ok)
-            ok = field("K", kv_bytes, [&](const core::SessionIdentityBuilder::ByteSink& sink) {
-                     return visit_live_kv(kv.k, kv, k_span, [&](const uint8_t* p, size_t size) {
-                         return sink(p, size);
-                     }, err);
-                 }) &&
-                 field("V", kv_bytes, [&](const core::SessionIdentityBuilder::ByteSink& sink) {
-                     return visit_live_kv(kv.v, kv, v_span, [&](const uint8_t* p, size_t size) {
-                         return sink(p, size);
-                     }, err);
-                 }) &&
-                 field("pooled", pooled, [&](const core::SessionIdentityBuilder::ByteSink& sink) {
-                     return kv.pooled.visit(0, (size_t) pooled, [&](const uint8_t* p, size_t size, size_t) {
-                         return sink(p, size);
-                     });
-                 });
-        if (!ok && err.empty()) err = "streamed KV hash failed";
-        if (ok && detail) detail->kv_live_bytes += 2 * kv_bytes;
+        uint64_t live_bytes = 0;
+        const bool ok = hash_snapshot_kv(*direct, layer, kv, n, err, detail ? &live_bytes : nullptr);
+        if (ok && detail) detail->kv_live_bytes += live_bytes;
         hash_ns += elapsed_ns(started);
         return ok;
     }
@@ -137,6 +166,16 @@ struct SnapshotCapture {
 
 inline void capture_field(Result& out, SnapshotCapture* snapshot, int64_t layer, const char* name,
                           std::span<const uint8_t> bytes) {
+    if (snapshot && snapshot->deferred) {
+        SnapshotHashOp op;
+        op.layer = layer;
+        op.name = name;
+        op.data = bytes.data();
+        op.size = bytes.size();
+        snapshot->deferred->push_back(op);
+        snapshot->view_bytes += bytes.size();
+        return;
+    }
     const auto started = snapshot ? Clock::now() : Clock::time_point{};
     if (snapshot && snapshot->direct) {
         observe(*snapshot->direct, layer, name, bytes);

@@ -37,6 +37,14 @@ static int normalise(int status) {
 #endif
 }
 
+static bool set_env(const char* name, const char* value) {
+#if defined(_WIN32)
+    return _putenv_s(name, value ? value : "") == 0;
+#else
+    return value ? setenv(name, value, 1) == 0 : unsetenv(name) == 0;
+#endif
+}
+
 static std::string read_file(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     std::ostringstream text;
@@ -251,6 +259,21 @@ int main(int argc, char** argv) {
                     assets + " --serve --loopback 0 --expert-pcie --expert-slots 128 --expert-profile x --expert-swaps 4 --measure-verify-layers",
                     "--measure-verify-layers requires --time-service", errpath,
                     "swap verify layer measurement without --time-service");
+    expect_rejected(probe, assets + " --overlap-snapshot-check",
+                    "--overlap-snapshot-check requires --serve --reuse-checkpoint --snapshot-views", errpath,
+                    "overlap snapshot check without --serve");
+    expect_rejected(probe, assets + " --reuse-checkpoint --snapshot-views --overlap-snapshot-check",
+                    "--overlap-snapshot-check requires --serve --reuse-checkpoint --snapshot-views", errpath,
+                    "overlap snapshot check with reuse and views but without --serve");
+    expect_rejected(probe, assets + " --serve --loopback 0 --overlap-snapshot-check",
+                    "--overlap-snapshot-check requires --serve --reuse-checkpoint --snapshot-views", errpath,
+                    "overlap snapshot check without reuse and views");
+    expect_rejected(probe, assets + " --serve --loopback 0 --snapshot-views --overlap-snapshot-check",
+                    "--overlap-snapshot-check requires --serve --reuse-checkpoint --snapshot-views", errpath,
+                    "overlap snapshot check without --reuse-checkpoint");
+    expect_rejected(probe, assets + " --serve --loopback 0 --reuse-checkpoint --overlap-snapshot-check",
+                    "--overlap-snapshot-check requires --serve --reuse-checkpoint --snapshot-views", errpath,
+                    "overlap snapshot check without --snapshot-views");
 
     if (!write_profile(profile)) {
         ++failures;
@@ -288,7 +311,9 @@ int main(int argc, char** argv) {
             }
         }
     }
-    for (const char* extra : {"--measure-verify-layers --time-service"}) {
+    for (const char* extra : {"--measure-verify-layers --time-service",
+                              "--reuse-checkpoint --snapshot-views --overlap-snapshot-check",
+                              "--reuse-checkpoint --snapshot-views --overlap-snapshot-check --measure-snapshot"}) {
         const std::string args = assets + " --serve --loopback 0 " + extra;
         const PositiveRun got = run_positive(probe, args, errpath);
         if (got.code != 1) {
@@ -297,6 +322,7 @@ int main(int argc, char** argv) {
                         extra, got.code, args.c_str());
         }
         if (got.err.find("service options require --serve") != std::string::npos ||
+            got.err.find("--overlap-snapshot-check requires") != std::string::npos ||
             got.err.find("usage: segment_prefill_probe") != std::string::npos) {
             ++failures;
             std::printf("FAIL: legal ordinary serve command (%s) was rejected at argument parsing\nstderr: %s\n",
@@ -307,6 +333,25 @@ int main(int argc, char** argv) {
             std::printf("FAIL: legal ordinary serve command (%s) did not reach the loopback listener\nstdout: %s\n",
                         extra, got.out.c_str());
         }
+    }
+    // A valid trace file used to hit an MSVC setvbuf crash during static initialization;
+    // reaching the listener and exiting through the ordinary model-open error covers it.
+    const std::string tracepath = "segment_swap_option_" + suffix + "_trace.jsonl";
+    std::filesystem::remove(tracepath, ec);
+    if (!set_env("STRATA_GAP_TRACE", "1") || !set_env("STRATA_GAP_TRACE_FILE", tracepath.c_str())) {
+        ++failures;
+        std::printf("FAIL: cannot set the gap-trace environment\n");
+    } else {
+        const PositiveRun traced = run_positive(probe, assets + " --serve --loopback 0", errpath);
+        if (traced.code != 1 || traced.out.find("PORT ") == std::string::npos ||
+            !std::filesystem::exists(tracepath)) {
+            ++failures;
+            std::printf("FAIL: gap-trace startup exit %d, listener/example trace missing\nstdout: %s\nstderr: %s\n",
+                        traced.code, traced.out.c_str(), traced.err.c_str());
+        }
+        (void) set_env("STRATA_GAP_TRACE", nullptr);
+        (void) set_env("STRATA_GAP_TRACE_FILE", nullptr);
+        std::filesystem::remove(tracepath, ec);
     }
     std::filesystem::remove(profile, ec);
     std::filesystem::remove(errpath, ec);

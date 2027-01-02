@@ -119,6 +119,10 @@ void print_done(const Stage& stage, const Plan& plan, const Channel& channel, un
                      (unsigned long long) stage.snapshot.crc_bytes, (unsigned long long) stage.snapshot.trace.digest(),
                      stage.snapshot_crc == crc32c ? "scalar" : "sse42", stage.snapshot.reuses,
                      (unsigned long long) stage.snapshot.copy_bytes, (unsigned long long) stage.snapshot.view_bytes);
+    if (!finish && stage.overlap_snapshot_check)
+        std::printf(",\"snapshot_critical_ns\":%llu,\"snapshot_wait_ns\":%llu",
+                    (unsigned long long) stage.snapshot.critical_ns,
+                    (unsigned long long) stage.snapshot.wait_ns);
     if (!finish && stage.measure_snapshot) print_snapshot_read(stage.snapshot.detail);
     if (!finish && stage.gdn_pin)
         std::printf(",\"snapshot_pinned_bytes\":%llu", (unsigned long long) stage.gdn_pin->bytes());
@@ -585,6 +589,7 @@ void serve(Stage& stage, Plan& plan, Channel& channel, Session session, const se
                 return;
             }
             const auto request = service::parse(command, plan.context, plan.vocab);
+            gap_trace_request(stage, channel.epoch, "tail");
             plan.service_prompt(uint32_t(request.prompt.size() - 1));
             Peer peer{stage, plan, channel, session};
             const Publish delivery = [&](int32_t id, uint64_t epoch, size_t index, bool& stop) {
@@ -770,6 +775,7 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
         if (options.pin_checkpoint_gdn) stage.gdn_pin.emplace();
         stage.snapshot_views = options.snapshot_views;
         stage.measure_snapshot = options.measure_snapshot;
+        stage.overlap_snapshot_check = options.overlap_snapshot_check;
     }
     p.model = stage.open(base, cut, !port);
     if (gpu_experts) {

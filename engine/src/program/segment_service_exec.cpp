@@ -4,11 +4,100 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace strata::program::parity {
+
+namespace {
+
+// One --overlap-snapshot-check window: hash the read-only host snapshot (saved checkpoint
+// fields, ple_prev and the persistent K/V buffers) exactly as digest(true) did, and CRC the
+// saved checkpoint, while the main thread runs prepare_swaps() and window.verify(). The worker
+// touches only those read-only buffers plus this local result; it never calls CUDA or writes
+// Stage state. The owner joins before Stage::verify returns or rethrows.
+struct SnapshotOverlap {
+    struct Result {
+        uint64_t state = 0;
+        uint32_t crc = 0;
+        uint64_t hash_ns = 0, crc_ns = 0, crc_bytes = 0, live_kv_bytes = 0;
+        bool ok = false;
+        std::string err;
+        Clock::time_point finished{};
+    };
+
+    std::vector<SnapshotHashOp> ops;
+    // Capture-time copy of the session's two PLE history IDs: a self-committing verifier
+    // may advance the live session while the worker hashes, so the worker reads this copy.
+    std::array<int32_t, 2> ple_prev{};
+    uint64_t seed = 0;
+    uint64_t prefix_ns = 0, wait_ns = 0;
+    Result result;
+    std::thread worker;
+
+    SnapshotOverlap() = default;
+    SnapshotOverlap(const SnapshotOverlap&) = delete;
+    SnapshotOverlap& operator=(const SnapshotOverlap&) = delete;
+    ~SnapshotOverlap() {
+        if (worker.joinable()) worker.join();
+    }
+
+    void launch(const core::ConversationCheckpoint& saved, decltype(&crc32c) crc_fn) {
+        worker = std::thread([this, &saved, crc_fn] {
+            try {
+                const auto started = Clock::now();
+                core::SessionIdentityBuilder state(seed);
+                std::string error;
+                uint64_t live = 0;
+                for (const auto& op : ops) {
+                    if (op.streamed_kv) {
+                        if (!hash_snapshot_kv(state, op.layer, *op.kv, op.n, error, &live)) {
+                            result.ok = false;
+                            result.err = error;
+                            result.finished = Clock::now();
+                            return;
+                        }
+                    } else {
+                        observe(state, op.layer, op.name, {op.data, op.size});
+                    }
+                }
+                result.state = state.digest();
+                const auto hashed = Clock::now();
+                result.hash_ns = elapsed_ns(started, hashed);
+                uint64_t bytes = 0;
+                result.crc = checksum(saved, crc_fn, &bytes);
+                result.crc_bytes = bytes;
+                const auto done = Clock::now();
+                result.crc_ns = elapsed_ns(hashed, done);
+                result.live_kv_bytes = live;
+                result.ok = true;
+                result.finished = done;
+            } catch (const std::exception& error) {
+                result.ok = false;
+                result.err = error.what();
+                result.finished = Clock::now();
+            } catch (...) {
+                result.ok = false;
+                result.err = "snapshot hash worker failed";
+                result.finished = Clock::now();
+            }
+        });
+    }
+
+    void join() {
+        if (!worker.joinable()) return;
+        const auto started = Clock::now();
+        worker.join();
+        wait_ns += elapsed_ns(started);
+    }
+};
+
+}  // namespace
 
 bool GpuExperts::open(Plan& plan, LayerSegment& segment, const Ranking& ranking, const service::Options& options,
                       std::string& err) {
@@ -173,6 +262,8 @@ void Stage::reset() {
     head_routes = tail_routes = interrupted_pos = interrupted_rows = 0;
     trace.clear();
     snapshot = {};
+    gap_epoch = 0;
+    gap_role = "none";
     stop_pos.reset();
     if (hooks.on_reset) hooks.on_reset(*this);
 }
@@ -216,26 +307,150 @@ uint64_t Stage::digest(bool before_window) {
     return value;
 }
 
+namespace {
+
+struct GapTraceLog {
+    bool enabled = false;
+    std::FILE* out = nullptr;
+};
+
+// STRATA_GAP_TRACE=1: one JSON line per service request and per saved window checkpoint.
+// Read once at process start.  Default off: the log is never opened and every call below is a
+// branch-only no-op.  Lines go to STRATA_GAP_TRACE_FILE (append) when set, otherwise stderr;
+// each line is flushed so a crash or fatal window keeps the windows already logged.
+const GapTraceLog kGapTrace = [] {
+    GapTraceLog trace;
+    const char* on = std::getenv("STRATA_GAP_TRACE");
+    if (on == nullptr || std::strcmp(on, "1") != 0) return trace;
+    trace.enabled = true;
+    const char* path = std::getenv("STRATA_GAP_TRACE_FILE");
+    if (path != nullptr && path[0] != '\0') {
+        if (std::FILE* file = std::fopen(path, "ab")) trace.out = file;
+    }
+    if (trace.out == nullptr) trace.out = stderr;
+    return trace;
+}();
+
+void gap_trace_window(const Stage& stage) {
+    if (!kGapTrace.enabled || stage.gap_epoch == 0) return;
+    std::fprintf(kGapTrace.out,
+                 "{\"tag\":\"strata-gap\",\"event\":\"window\",\"epoch\":%llu,\"role\":\"%s\","
+                 "\"snapshots\":%u,\"history\":%zu,\"state\":\"%016llx\",\"crc\":\"%08x\"}\n",
+                 (unsigned long long) stage.gap_epoch, stage.gap_role, stage.snapshot.count,
+                 stage.history.size(), (unsigned long long) stage.base_state, (unsigned) stage.saved_crc);
+    std::fflush(kGapTrace.out);
+}
+
+}  // namespace
+
+void gap_trace_request(Stage& stage, uint64_t epoch, const char* role) {
+    if (!kGapTrace.enabled) return;
+    stage.gap_epoch = epoch;
+    stage.gap_role = role;
+    std::fprintf(kGapTrace.out, "{\"tag\":\"strata-gap\",\"event\":\"request\",\"epoch\":%llu,\"role\":\"%s\"}\n",
+                 (unsigned long long) epoch, role);
+    std::fflush(kGapTrace.out);
+}
+
 void Stage::verify(const Tokens& ids, std::span<const float> input, std::span<int32_t> predictions) {
+    auto window_verify = [&] {
+        prepare_swaps();
+        const auto started = time_service ? Clock::now() : Clock::time_point{};
+        check(window.verify(history.size(), ids, input, predictions, err), err);
+        if (time_service) verify_ns += elapsed_ns(started);
+    };
     if (capture_checkpoint) {
         require(window.idle(), "pending window owns checkpoint");
         const auto previous = checkpoint_storage(saved);
-        const auto started = Clock::now();
-        base_state = digest(true);
-        const auto captured = Clock::now();
-        saved_crc = checksum(saved, snapshot_crc, &snapshot.crc_bytes);
-        const auto finished = Clock::now();
-        snapshot.crc_ns += elapsed_ns(captured, finished);
-        snapshot.total_ns += elapsed_ns(started, finished);
-        ++snapshot.count;
-        if (previous == checkpoint_storage(saved)) ++snapshot.reuses;
-        snapshot.trace.u64("state", base_state);
-        snapshot.trace.u64("crc", saved_crc);
+        if (overlap_snapshot_check) {
+            require(reuse_checkpoint && snapshot_views,
+                    "--overlap-snapshot-check requires --serve --reuse-checkpoint --snapshot-views");
+            const auto started = Clock::now();
+            SnapshotOverlap overlap;
+            overlap.seed = prefix(history);
+            overlap.prefix_ns = elapsed_ns(started);
+            const auto reading = Clock::now();
+            // The synchronous capture still performs every D2H copy, validation and saved/KV
+            // fill; only the host hash/CRC steps are recorded for the worker.
+            SnapshotCapture target{saved, reuse_checkpoint, nullptr, &snapshot_kv};
+            target.deferred = &overlap.ops;
+            if (measure_snapshot) target.detail = &snapshot.detail;
+            if (gdn_pin) target.gdn_pin = &gdn_pin.value();
+            Result got(0, 1, 1, false);
+            check(capture(segment, history, got, err, &target), err);
+            const auto captured = Clock::now();
+            const auto& session = segment.session();
+            overlap.ple_prev = {session.ple_prev[0], session.ple_prev[1]};
+            for (auto& op : overlap.ops) {
+                if (!op.streamed_kv && op.data == reinterpret_cast<const uint8_t*>(session.ple_prev)) {
+                    op.data = reinterpret_cast<const uint8_t*>(overlap.ple_prev.data());
+                    break;
+                }
+            }
+            overlap.launch(saved, snapshot_crc);
+            // Everything the main thread does after the snapshot starts and before the
+            // window runs (prefix seed, capture, worker launch and setup) delays the window.
+            const auto pre_verify_ns = elapsed_ns(started);
+            try {
+                window_verify();
+            } catch (...) {
+                overlap.join();
+                throw;
+            }
+            overlap.join();
+            const auto& result = overlap.result;
+            check(result.ok, result.err);
+            const auto read_ns = elapsed_ns(reading, captured) - target.copy_ns - target.hash_ns;
+            // state_check_ns stays read + copy + hash of this digest, as in the synchronous path.
+            ++state_checks;
+            state_check_ns += overlap.prefix_ns + read_ns + target.copy_ns + result.hash_ns;
+            snapshot.read_ns += read_ns;
+            snapshot.copy_ns += target.copy_ns;
+            snapshot.copy_bytes += target.copy_bytes;
+            snapshot.view_bytes += target.view_bytes;
+            snapshot.hash_ns += overlap.prefix_ns + result.hash_ns;
+            snapshot.crc_ns += result.crc_ns;
+            snapshot.crc_bytes += result.crc_bytes;
+            // The work chain ends when the worker finishes; window_verify overlaps it. Keep the
+            // envelope at least as wide as the critical path (pre-verify + join wait), since join
+            // also covers thread teardown, so critical_ns <= snapshot_ns by construction.
+            const auto work_ns = elapsed_ns(started, result.finished);
+            const auto critical_ns = pre_verify_ns + overlap.wait_ns;
+            snapshot.total_ns += std::max(critical_ns, work_ns);
+            snapshot.critical_ns += critical_ns;
+            snapshot.wait_ns += overlap.wait_ns;
+            base_state = result.state;
+            saved_crc = result.crc;
+            ++snapshot.count;
+            if (previous == checkpoint_storage(saved)) ++snapshot.reuses;
+            snapshot.trace.u64("state", base_state);
+            snapshot.trace.u64("crc", saved_crc);
+            // The overlap worker finished after window_verify: log the completed snapshot.
+            gap_trace_window(*this);
+            if (target.detail) {
+                for (const auto* field : checkpoint_fields(saved)) target.detail->checkpoint_bytes += field->size();
+                target.detail->kv_live_bytes += result.live_kv_bytes;
+            }
+        } else {
+            const auto started = Clock::now();
+            base_state = digest(true);
+            const auto captured = Clock::now();
+            saved_crc = checksum(saved, snapshot_crc, &snapshot.crc_bytes);
+            const auto finished = Clock::now();
+            snapshot.crc_ns += elapsed_ns(captured, finished);
+            snapshot.total_ns += elapsed_ns(started, finished);
+            ++snapshot.count;
+            if (previous == checkpoint_storage(saved)) ++snapshot.reuses;
+            snapshot.trace.u64("state", base_state);
+            snapshot.trace.u64("crc", saved_crc);
+            // The synchronous path knows its baseline before the window runs: keep the line even
+            // when window_verify itself fails.
+            gap_trace_window(*this);
+            window_verify();
+        }
+    } else {
+        window_verify();
     }
-    prepare_swaps();
-    const auto started = time_service ? Clock::now() : Clock::time_point{};
-    check(window.verify(history.size(), ids, input, predictions, err), err);
-    if (time_service) verify_ns += elapsed_ns(started);
 }
 
 void Stage::cancel() {
@@ -592,6 +807,9 @@ HeadResult run_head_service(Stage& a, const Plan& p, Channel& ch, const HeadHook
             if (!ch.receive(request, nullptr, progress.finished && !p.recovery, opening)) break;
             const auto h = request.label;
             if (opening && h.op == Op::Quit && !recovering) return {true, cache.replays};
+            // STRATA_GAP_TRACE: one head request boundary per request; opening is true only on
+            // its first frame, and the terminal Quit returned above.
+            if (opening && h.op != Op::Status) gap_trace_request(a, ch.epoch, "head");
             opening = false;
             if (recovering) {
                 const auto last = get<uint64_t>(status, 0);

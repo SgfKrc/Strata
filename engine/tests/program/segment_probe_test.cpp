@@ -233,6 +233,60 @@ static void check_kv_buffer_reuse() {
     expect(!(zeroed == before), "a fresh KV buffer is zero-filled on its first resize");
 }
 
+static void check_deferred_hash_ops() {
+    using strata::core::SessionIdentityBuilder;
+    strata::core::ConversationCheckpoint saved;
+    std::vector<uint8_t> gdn(137), ple(19);
+    for (size_t i = 0; i < gdn.size(); ++i) gdn[i] = (uint8_t) (i * 29 + 3);
+    for (size_t i = 0; i < ple.size(); ++i) ple[i] = (uint8_t) (i * 17 + 7);
+    parity::Result out(0, 1, 1, false);
+    std::vector<parity::SnapshotHashOp> ops;
+    parity::SnapshotCapture deferred{saved, true, nullptr};
+    deferred.deferred = &ops;
+    parity::capture_field(out, &deferred, 3, "gdn", gdn);
+    parity::capture_field(out, &deferred, 1, "ple", ple);
+    expect(out.state.empty() && ops.size() == 2 && deferred.copy_bytes == 0 &&
+           deferred.view_bytes == gdn.size() + ple.size(),
+           "deferred capture records field descriptors without copying or hashing");
+
+    strata::core::ConversationKv kv;
+    kv.page_size = 4; kv.heads = 2; kv.head_dim = 3; kv.pooled_rows = 2; kv.idx_dim = 2; kv.cells = 4;
+    const size_t part = (size_t) kv.cells * kv.heads * kv.head_dim * sizeof(uint16_t);
+    const size_t pooled = (size_t) kv.pooled_rows * kv.idx_dim * sizeof(float);
+    fill_buffer(kv.k, part, 11);
+    fill_buffer(kv.v, part, 41);
+    fill_buffer(kv.pooled, pooled, 71);
+    const int64_t n = 3;
+    std::vector<uint8_t> k_bytes, v_bytes, pooled_bytes(pooled);
+    std::string err;
+    if (!parity::live_kv(kv.k, kv, n, k_bytes, err) || !parity::live_kv(kv.v, kv, n, v_bytes, err) ||
+        !kv.pooled.read(pooled_bytes.data(), 0, pooled)) {
+        ++failures;
+        std::printf("FAIL: deferred hash KV fixture could not be materialized\n");
+        return;
+    }
+    parity::SnapshotHashOp kv_op;
+    kv_op.streamed_kv = true; kv_op.layer = 4; kv_op.kv = &kv; kv_op.n = n;
+    ops.push_back(kv_op);
+
+    SessionIdentityBuilder expected(55), replayed(55);
+    parity::observe(expected, 3, "gdn", gdn);
+    parity::observe(expected, 1, "ple", ple);
+    parity::observe(expected, 4, "K", k_bytes);
+    parity::observe(expected, 4, "V", v_bytes);
+    parity::observe(expected, 4, "pooled", pooled_bytes);
+    for (const auto& op : ops) {
+        if (op.streamed_kv) {
+            expect(parity::hash_snapshot_kv(replayed, op.layer, *op.kv, op.n, err),
+                   "deferred worker hashes a KV descriptor");
+        } else {
+            parity::observe(replayed, op.layer, op.name, {op.data, op.size});
+        }
+    }
+    expect(replayed.digest() == expected.digest(),
+           "deferred field and KV descriptors replay the synchronous digest in order");
+}
+
 static void check_snapshot_views() {
     using strata::core::SessionIdentityBuilder;
     strata::core::ConversationCheckpoint saved;
@@ -261,6 +315,7 @@ int main() {
     check_parity();
     check_bytes_stream();
     check_stream_kv();
+    check_deferred_hash_ops();
     check_kv_buffer_reuse();
     check_snapshot_views();
     if (failures != 0) {

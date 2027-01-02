@@ -29,9 +29,11 @@ public:
             err = "cannot pin empty checkpoint GDN";
             return false;
         }
+        const auto old_size = storage.size();
         storage.resize(bytes);
         const auto status = core::pin_register(storage.data(), bytes, cudaHostRegisterPortable);
         if (status != cudaSuccess) {
+            storage.resize(old_size);
             err = std::string("checkpoint GDN registration failed: ") + cudaGetErrorString(status);
             return false;
         }

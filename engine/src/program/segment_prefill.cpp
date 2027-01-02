@@ -76,7 +76,7 @@ void usage() {
                          "--expert-pcie [--expert-slots N --expert-profile PATH "
                          "[--expert-swaps N [--expert-swap-retain-heat] [--expert-swap-multi]]]] [--eos-ids IDS] "
                          "[--measure-prefill] [--measure-snapshot] [--time-service [--measure-verify-layers]] [--defer-state-checks] [--fast-snapshot-crc] "
-                         "[--reuse-checkpoint [--pin-checkpoint-gdn]] [--snapshot-views] [--service-fault retry|closed]]] "
+                         "[--reuse-checkpoint [--pin-checkpoint-gdn]] [--snapshot-views] [--overlap-snapshot-check] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
 }
 
@@ -110,6 +110,7 @@ void parse_arguments(int argc, char** argv, Options& o, std::string& profile, st
         if (key == "--reuse-checkpoint") { o.service.reuse_checkpoint = true; continue; }
         if (key == "--pin-checkpoint-gdn") { o.service.pin_checkpoint_gdn = true; continue; }
         if (key == "--snapshot-views") { o.service.snapshot_views = true; continue; }
+        if (key == "--overlap-snapshot-check") { o.service.overlap_snapshot_check = true; continue; }
         if (++i == argc) throw std::invalid_argument("missing option value");
         const char* value = argv[i];
         if (key == "--pack") o.base.pack = value;
@@ -190,10 +191,12 @@ void validate_serve(Options& o, int64_t n, const std::string& profile) {
     if ((o.serve && !o.fragments.fault.empty()) || (!network && (!o.fragments.fault.empty() || o.fragments.frame)) ||
         (network && (o.layer.fallback || o.layer.fault != strata::prefill::PinFault::None)))
         throw std::invalid_argument("fragment options require layer-major loopback without fallback");
+    if (o.service.overlap_snapshot_check && (!o.serve || !o.service.reuse_checkpoint || !o.service.snapshot_views))
+        throw std::invalid_argument("--overlap-snapshot-check requires --serve --reuse-checkpoint --snapshot-views");
     if (!o.serve && (!o.service.eos.empty() || o.service.defer_checks || o.service.fast_snapshot_crc ||
                      o.service.reuse_checkpoint || o.service.pin_checkpoint_gdn || o.service.snapshot_views || o.service.measure_prefill ||
                      o.service.measure_snapshot || o.service.time_service || o.service.measure_verify_layers ||
-                     o.service_fault != parity::ServiceFault::None))
+                     o.service.overlap_snapshot_check || o.service_fault != parity::ServiceFault::None))
         throw std::invalid_argument("service options require --serve");
     if (o.service.pin_checkpoint_gdn && !o.service.reuse_checkpoint)
         throw std::invalid_argument("--pin-checkpoint-gdn requires --reuse-checkpoint");
@@ -476,7 +479,18 @@ bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, st
                 detail->kv_read_bytes += kv.k.size() + kv.v.size() + kv.pooled.size();
                 detail->pooled_bytes += kv.pooled.size();
             }
-            if (snapshot && snapshot->direct) {
+            if (snapshot && snapshot->deferred) {
+                if (!reuse_kv) return fail(err, "deferred snapshot hash requires persistent KV buffers");
+                LiveKvSpan k_span, v_span;
+                if (!live_kv_geometry(kv.k, kv, n, k_span, err) || !live_kv_geometry(kv.v, kv, n, v_span, err))
+                    return false;
+                SnapshotHashOp op;
+                op.streamed_kv = true;
+                op.layer = l;
+                op.kv = &kv;
+                op.n = n;
+                snapshot->deferred->push_back(op);
+            } else if (snapshot && snapshot->direct) {
                 // snapshot-views: hash live K/V/pooled straight from the saved buffers, no host tensors.
                 if (!snapshot->stream_kv(l, kv, n, err)) return false;
             } else {

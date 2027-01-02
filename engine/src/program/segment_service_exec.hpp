@@ -62,6 +62,10 @@ struct SnapshotStats {
     unsigned count = 0, reuses = 0;
     uint64_t copy_bytes = 0, view_bytes = 0;
     uint64_t total_ns = 0, read_ns = 0, copy_ns = 0, hash_ns = 0, crc_ns = 0, crc_bytes = 0;
+    // --overlap-snapshot-check: main-thread wall from snapshot start through worker launch
+    // up to window_verify(), plus join wait; and the join wait alone. Reported whenever the
+    // switch is on (head DONE only), independent of --measure-snapshot.
+    uint64_t critical_ns = 0, wait_ns = 0;
     core::SessionIdentityBuilder trace{0};
 };
 
@@ -154,11 +158,15 @@ struct Stage {
     std::vector<core::ConversationKv> snapshot_kv;
     uint64_t base_state = 0;
     uint32_t saved_crc = 0;
+    // STRATA_GAP_TRACE=1: current request epoch/role for the per-window diagnostic log.
+    uint64_t gap_epoch = 0;
+    const char* gap_role = "none";
     unsigned commits = 0, chunks = 0, cancels = 0, timeouts = 0;
     uint64_t state_checks = 0, state_check_ns = 0, client_ack_ns = 0;
     SnapshotStats snapshot;
     decltype(&crc32c) snapshot_crc = crc32c;
     bool reuse_checkpoint = false, snapshot_views = false;
+    bool overlap_snapshot_check = false;
     bool state_tracking = false;
     bool capture_checkpoint = false;
     bool swap_retain_heat = false;
@@ -183,6 +191,10 @@ struct Stage {
     void begin_windows();
     void commit(const Tokens& ids, uint32_t keep, Result* got = nullptr);
 };
+
+// Diagnostic only: starts a request in the STRATA_GAP_TRACE log; a no-op unless the process
+// was started with STRATA_GAP_TRACE=1.  It never changes state, output or protocol.
+void gap_trace_request(Stage& stage, uint64_t epoch, const char* role);
 
 struct Peer {
     Stage& tail;

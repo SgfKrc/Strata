@@ -19,6 +19,11 @@ struct Options {
     bool reuse_checkpoint = false;
     bool pin_checkpoint_gdn = false;
     bool snapshot_views = false;
+    // Explicit before-window overlap: hash the read-only host snapshot and CRC on a CPU
+    // worker while the main thread runs prepare_swaps/window.verify, then join before
+    // Stage::verify returns. Requires --serve --reuse-checkpoint --snapshot-views; off keeps
+    // the synchronous digest/CRC path and the old JSON byte-for-byte.
+    bool overlap_snapshot_check = false;
     // Observation-only sampling: it validates nothing and only collects layer_flow/prefill_bytes
     // from the passive observer. Layer-flow verification belongs to --super / explicit checks.
     // Window timing (service_ns/close_ns/window_ns) is controlled by time_service only.
