@@ -349,6 +349,7 @@ void Stage::begin_windows() {
         gpu->before_decode = segment.expert_storage().file_bytes;
     }
     prompt.reset();
+    window.set_measure_verify_layers(measure_verify_layers);
     if (initialized) check(window.restart(history.size(), err), err);
     else {
         check(window.init(segment, pool, history.size(), err, nullptr, gpu ? gpu->cache() : nullptr), err);
@@ -358,6 +359,7 @@ void Stage::begin_windows() {
         }
         initialized = true;
     }
+    if (measure_verify_layers) window.reset_verify_layer_timers();
     if (time_service) {
         wait_start_ms = window.layer_wait_ms();
         host_start_ms = window.layer_host_ms();

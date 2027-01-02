@@ -1366,6 +1366,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     strata::kernels::fused_gr_persist_init();   // opt-in STRATA_HC_PERSIST=1 (HIP)
     wt_ = &wt;
     g_ = &g;
+    if (measure_layers_) {
+        layer_wait_ms_.assign((size_t) g.n_layers, 0.0);
+        layer_pool_ms_.assign((size_t) g.n_layers, 0.0);
+    } else {
+        layer_wait_ms_.clear();
+        layer_pool_ms_.clear();
+    }
     ss_ = &ss;
     hits_ = hits;
     head_ = head;
@@ -7095,7 +7102,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (dev_pcie_run && h_dev_skip_ != nullptr && (size_t) k < dev_skip_n_ &&
             ((const volatile uint32_t*) h_dev_skip_)[k] != 0u) {
             if (g_trace) trace_ev("DEV-PCIE-SKIP", k, l, (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
-            ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
+            add_layer_wait(l, std::chrono::duration<double, std::milli>(b - a).count());
             continue;
         }
         if (probe_this && k == 0)
@@ -7157,8 +7164,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             if (!sink_.peer_signals_flag) *flag = want;
         }
         if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = ms_since(b);
-        ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
+        add_layer_wait(l, std::chrono::duration<double, std::milli>(b - a).count());
+        add_layer_pool(l, ms_since(b));
     }
     // (#646 staged the next stage's inputs here; 0.1.39b keeps the layer split's order: each stage stages its own)
     if (chain) {
@@ -9502,7 +9509,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (dev_pcie_batch && h_dev_skip_ != nullptr && (size_t) k < dev_skip_n_ &&
             ((const volatile uint32_t*) h_dev_skip_)[k] != 0u) {
             if (g_trace) trace_ev("DEV-PCIE-SKIP", k, l, (int64_t) std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
-            ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
+            add_layer_wait(l, std::chrono::duration<double, std::milli>(b - a).count());
             continue;
         }
         cur_layer_ = want - 1;
@@ -9528,8 +9535,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
         }
         *flag = want;
-        ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
+        add_layer_wait(l, std::chrono::duration<double, std::milli>(b - a).count());
+        add_layer_pool(l, ms_since(b));
     }
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
@@ -10040,7 +10047,7 @@ int Verifier::batch_serve(PoolMultiFn pool, void* user) {
             raise_flag_b_ordered(want);   // behind any copy still queued from an earlier layer
         }
         *(volatile uint32_t*) h_flag_ = want;
-        ms_pool += ms_since(b);
+        add_layer_pool(l, ms_since(b));
         ring_now();
         b_state_.fetch_add(1ull, std::memory_order_release);
     }
@@ -10473,7 +10480,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
             return 0;
         }
         const Clock::time_point b = Clock::now();
-        ms_wait += now_ms() - fl_since_ms_;
+        add_layer_wait(l, now_ms() - fl_since_ms_);
         const int grp = (int) (fl_k_ % G);
         cur_layer_ = want - 1;
         set_plan_slot(grp);
@@ -10502,7 +10509,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         if (fl_k_ == 0 && !gather_ple()) return -1;
         if (!sink_.peer_signals_flag) *(volatile uint32_t*) h_flag_ = want;
         ++fl_k_;
-        ms_pool += ms_since(b);
+        add_layer_pool(l, ms_since(b));
         fl_since_ms_ = fl_flush_ms_ = now_ms();
     }
     return 1;
@@ -10590,11 +10597,47 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     return true;
 }
 
+void Verifier::set_measure_verify_layers(bool on) {
+    measure_layers_ = on;
+    if (!on) {
+        layer_wait_ms_.clear();
+        layer_pool_ms_.clear();
+    } else if (g_ != nullptr && layer_wait_ms_.size() != (size_t) g_->n_layers) {
+        layer_wait_ms_.assign((size_t) g_->n_layers, 0.0);
+        layer_pool_ms_.assign((size_t) g_->n_layers, 0.0);
+    }
+}
+
+void Verifier::reset_verify_layer_timers() {
+    std::fill(layer_wait_ms_.begin(), layer_wait_ms_.end(), 0.0);
+    std::fill(layer_pool_ms_.begin(), layer_pool_ms_.end(), 0.0);
+}
+
+void Verifier::add_layer_wait(int64_t layer, double ms) {
+    ms_wait += ms;
+    if (measure_layers_ && layer >= 0 && (size_t) layer < layer_wait_ms_.size())
+        layer_wait_ms_[(size_t) layer] += ms;
+}
+
+void Verifier::add_layer_pool(int64_t layer, double ms) {
+    ms_pool += ms;
+    if (measure_layers_ && layer >= 0 && (size_t) layer < layer_pool_ms_.size())
+        layer_pool_ms_[(size_t) layer] += ms;
+}
+
 void Verifier::absorb_stats(Verifier& o) {
     ms_wait += o.ms_wait; ms_pool += o.ms_pool; ms_host += o.ms_host; ms_commit += o.ms_commit;
     windows += o.windows;
     o.ms_wait = o.ms_pool = o.ms_host = o.ms_commit = 0;
     o.windows = 0;
+    if (measure_layers_ && o.measure_layers_ && layer_wait_ms_.size() == o.layer_wait_ms_.size()) {
+        for (size_t i = 0; i < layer_wait_ms_.size(); ++i) {
+            layer_wait_ms_[i] += o.layer_wait_ms_[i];
+            layer_pool_ms_[i] += o.layer_pool_ms_[i];
+            o.layer_wait_ms_[i] = 0.0;
+            o.layer_pool_ms_[i] = 0.0;
+        }
+    }
     for (int k = 0; k < 2; ++k)
         for (int i = 0; i < kProfPer; ++i) { prof_sum_[k][i] += o.prof_sum_[k][i]; o.prof_sum_[k][i] = 0; }
     prof_windows_ += o.prof_windows_;

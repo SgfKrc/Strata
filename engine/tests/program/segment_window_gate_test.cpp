@@ -49,6 +49,13 @@ int main() {
     SegmentWindow window;
     std::string err;
     expect(window.idle() && window.position() == 0, "a fresh window is idle at position 0");
+    expect(window.verify_layer_wait_ms().empty() && window.verify_layer_pool_ms().empty(),
+           "layer timing arrays stay unallocated while the measurement is off");
+    window.reset_verify_layer_timers();
+    window.set_measure_verify_layers(true);
+    expect(window.verify_layer_wait_ms().empty() && window.verify_layer_pool_ms().empty(),
+           "layer timing arrays allocate only in init");
+    window.set_measure_verify_layers(false);
     expect(!window.enable_expert_dma(err) &&
            failed_with(err, "window: expert DMA needs", "DMA gate rejects an unbound window"),
            "DMA gate rejects an unbound window");

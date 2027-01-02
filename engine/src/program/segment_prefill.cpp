@@ -74,7 +74,7 @@ void usage() {
                          "--serve [--super N [--tail-super N] [--frame-bytes N] | "
                          "--expert-pcie [--expert-slots N --expert-profile PATH "
                          "[--expert-swaps N [--expert-swap-retain-heat] [--expert-swap-multi]]]] [--eos-ids IDS] "
-                         "[--measure-prefill] [--measure-snapshot] [--time-service] [--defer-state-checks] [--fast-snapshot-crc] "
+                         "[--measure-prefill] [--measure-snapshot] [--time-service] [--measure-verify-layers] [--defer-state-checks] [--fast-snapshot-crc] "
                          "[--reuse-checkpoint] [--snapshot-views] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
 }
@@ -103,6 +103,7 @@ void parse_arguments(int argc, char** argv, Options& o, std::string& profile, st
         if (key == "--measure-prefill") { o.service.measure_prefill = true; continue; }
         if (key == "--measure-snapshot") { o.service.measure_snapshot = true; continue; }
         if (key == "--time-service") { o.service.time_service = true; continue; }
+        if (key == "--measure-verify-layers") { o.service.measure_verify_layers = true; continue; }
         if (key == "--defer-state-checks") { o.service.defer_checks = true; continue; }
         if (key == "--fast-snapshot-crc") { o.service.fast_snapshot_crc = true; continue; }
         if (key == "--reuse-checkpoint") { o.service.reuse_checkpoint = true; continue; }
@@ -189,7 +190,8 @@ void validate_serve(Options& o, int64_t n, const std::string& profile) {
         throw std::invalid_argument("fragment options require layer-major loopback without fallback");
     if (!o.serve && (!o.service.eos.empty() || o.service.defer_checks || o.service.fast_snapshot_crc ||
                      o.service.reuse_checkpoint || o.service.snapshot_views || o.service.measure_prefill ||
-                     o.service.measure_snapshot || o.service.time_service || o.service_fault != parity::ServiceFault::None))
+                     o.service.measure_snapshot || o.service.time_service || o.service.measure_verify_layers ||
+                     o.service_fault != parity::ServiceFault::None))
         throw std::invalid_argument("service options require --serve");
     if (o.serve && (o.port < 0 || n >= 0 || !o.ids.empty() || !o.scenario.empty()))
         throw std::invalid_argument("--serve needs --loopback and reads GEN requests instead of probe cases");

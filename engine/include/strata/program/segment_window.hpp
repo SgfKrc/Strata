@@ -36,6 +36,12 @@ public:
     const core::ExpertDispatch& dispatch() const { return dispatch_; }
     double layer_wait_ms() const { return ver_.ms_wait; }
     double layer_host_ms() const { return ver_.ms_pool; }
+    // --measure-verify-layers: forward the opt-in switch and expose the per-source-layer arrays.
+    // Off leaves the arrays empty, as the verifier never allocates them.
+    void set_measure_verify_layers(bool on) { ver_.set_measure_verify_layers(on); }
+    void reset_verify_layer_timers() { ver_.reset_verify_layer_timers(); }
+    const std::vector<double>& verify_layer_wait_ms() const { return ver_.verify_layer_wait_ms(); }
+    const std::vector<double>& verify_layer_pool_ms() const { return ver_.verify_layer_pool_ms(); }
     void observe_first_moe(core::Verifier::FirstMoEObserver record) { ver_.observe_first_moe(std::move(record)); }
     struct DmaStats {
         std::vector<int64_t> uploads;

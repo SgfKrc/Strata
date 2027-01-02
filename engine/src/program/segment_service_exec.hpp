@@ -134,6 +134,9 @@ struct Stage {
     History history;
     std::vector<prefill::LmLayer> trace;
     bool measure_prefill = false, measure_snapshot = false, time_service = false;
+    // --measure-verify-layers: per-source-layer arrays are reset at begin_windows (request
+    // baseline) and reported as ns deltas alongside the unchanged scalar baselines.
+    bool measure_verify_layers = false;
     uint64_t verify_ns = 0, commit_ns = 0;
     double wait_start_ms = 0, host_start_ms = 0;
     uint64_t prefill_bytes = 0;

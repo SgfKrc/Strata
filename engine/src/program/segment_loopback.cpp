@@ -90,6 +90,21 @@ void print_done(const Stage& stage, const Plan& plan, const Channel& channel, un
                     (unsigned long long) ((stage.window.layer_wait_ms() - stage.wait_start_ms) * 1e6),
                     (unsigned long long) ((stage.window.layer_host_ms() - stage.host_start_ms) * 1e6));
     }
+    if (stage.measure_verify_layers) {
+        // Per-source-layer request deltas: arrays are accumulated in double milliseconds, reset at
+        // begin_windows, and converted per element to truncated nanoseconds. Each sum differs from
+        // the unchanged scalar layer_wait_ns/layer_host_ns by double rounding plus at most n_layers ns
+        // of per-element truncation (<=40 ns for 40 layers).
+        const auto& waits = stage.window.verify_layer_wait_ms();
+        const auto& pools = stage.window.verify_layer_pool_ms();
+        std::printf(",\"verify_layer_wait_ns\":[");
+        for (size_t index = 0; index < waits.size(); ++index)
+            std::printf("%s%llu", index ? "," : "", (unsigned long long) (waits[index] * 1e6));
+        std::printf("],\"verify_layer_pool_ns\":[");
+        for (size_t index = 0; index < pools.size(); ++index)
+            std::printf("%s%llu", index ? "," : "", (unsigned long long) (pools[index] * 1e6));
+        std::printf("]");
+    }
     if (timing) print_timing(*timing);
     if (finish) std::printf(",\"finish\":\"%s\",\"cursor\":%zu,\"client_ack_ns\":%llu",
                             finish, cursor, (unsigned long long) stage.client_ack_ns);
@@ -742,6 +757,7 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
     bind_layer_hooks(stage, !layer && options.measure_prefill ? &ordinary : layer);
     stage.measure_prefill = options.measure_prefill;
     stage.time_service = options.time_service;
+    stage.measure_verify_layers = options.measure_verify_layers;
     stage.swap_retain_heat = options.swap_retain_heat;
     stage.state_tracking = serving || !scenario.empty();
     stage.capture_checkpoint = !scenario.empty() || (serving && !port);

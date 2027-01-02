@@ -236,6 +236,10 @@ int main(int argc, char** argv) {
     expect_rejected(probe,
                     assets + " --serve --loopback 0 --expert-pcie --expert-slots 128 --expert-profile x --expert-swaps 4 --calibrated-profile y",
                     "--calibrated-profile requires", errpath, "calibrated profile in --serve");
+    expect_rejected(probe, assets + " --measure-verify-layers", "service options require --serve", errpath,
+                    "verify layer measurement without --serve");
+    expect_rejected(probe, "--pack x --native-dense-gguf x --ple-gguf x --cut 20 --windows --measure-verify-layers",
+                    "service options require --serve", errpath, "verify layer measurement in --windows");
 
     if (!write_profile(profile)) {
         ++failures;
@@ -244,7 +248,8 @@ int main(int argc, char** argv) {
         const std::string positive = assets + " --serve --loopback 0 --expert-pcie --expert-slots 128 --expert-profile " +
             profile.string() + " --expert-swaps 4";
         for (const char* extra : {"", " --expert-swap-retain-heat", " --expert-swap-multi",
-                                  " --expert-swap-retain-heat --expert-swap-multi"}) {
+                                  " --expert-swap-retain-heat --expert-swap-multi",
+                                  " --measure-verify-layers", " --measure-verify-layers --time-service"}) {
             const std::string args = positive + extra;
             const PositiveRun got = run_positive(probe, args, errpath);
             if (got.code != 1) {
@@ -270,6 +275,26 @@ int main(int argc, char** argv) {
                 std::printf("FAIL: legal swap command (%s) did not reach the loopback listener\nstdout: %s\n",
                             extra, got.out.c_str());
             }
+        }
+    }
+    for (const char* extra : {"--measure-verify-layers", "--measure-verify-layers --time-service"}) {
+        const std::string args = assets + " --serve --loopback 0 " + extra;
+        const PositiveRun got = run_positive(probe, args, errpath);
+        if (got.code != 1) {
+            ++failures;
+            std::printf("FAIL: legal ordinary serve command (%s) exit %d (want 1 after model open), not 2: %s\n",
+                        extra, got.code, args.c_str());
+        }
+        if (got.err.find("service options require --serve") != std::string::npos ||
+            got.err.find("usage: segment_prefill_probe") != std::string::npos) {
+            ++failures;
+            std::printf("FAIL: legal ordinary serve command (%s) was rejected at argument parsing\nstderr: %s\n",
+                        extra, got.err.c_str());
+        }
+        if (got.out.find("PORT ") == std::string::npos) {
+            ++failures;
+            std::printf("FAIL: legal ordinary serve command (%s) did not reach the loopback listener\nstdout: %s\n",
+                        extra, got.out.c_str());
         }
     }
     std::filesystem::remove(profile, ec);
