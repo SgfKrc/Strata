@@ -70,10 +70,13 @@ struct SnapshotStats {
 };
 
 // Scalar prefill timing is reported for --measure-prefill as archived; window timing is
-// accumulated only for --time-service.
+// accumulated only for --time-service.  The first-token fields are populated only for
+// --measure-first-token (tail only) and stay zero otherwise.
 struct ServiceTiming {
     uint64_t prefill_ns = 0, close_ns = 0, service_ns = 0;
     std::vector<uint64_t> window_ns;
+    uint64_t first_prefill_hello_ns = 0, first_prefill_head_ns = 0, first_prefill_drain_ns = 0;
+    uint64_t first_token_ns = 0;
 };
 
 struct GpuExpertView {
@@ -144,6 +147,17 @@ struct Stage {
     // alongside the unchanged scalar baselines.
     bool measure_verify_layers = false;
     bool measure_verify_dma = false;
+    // --measure-first-token: per-request wall-clock stage accumulators, zeroed in Stage::reset
+    // (and by construction). verify_first2_ns records the first two complete Stage::verify
+    // calls including snapshot/join, distinct from verify_ns which times only window.verify.
+    // first_token_time is the delivery timestamp after the first token's stdout flush and
+    // before the client STOP/ACK wait; generate turns it into first_token_ns from its started.
+    bool measure_first_token = false;
+    uint64_t first_init_prompt_ns = 0, first_prefill_run_ns = 0, first_begin_windows_ns = 0;
+    uint64_t verify_first2_ns[2] = {0, 0};
+    unsigned verify_first2_calls = 0;
+    uint64_t first_prefill_hello_ns = 0, first_prefill_head_ns = 0, first_prefill_drain_ns = 0;
+    Clock::time_point first_token_time{};
     ExpertDma expert_dma = ExpertDma::Blobs;
     uint64_t verify_ns = 0, commit_ns = 0;
     double wait_start_ms = 0, host_start_ms = 0;

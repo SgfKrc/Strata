@@ -78,7 +78,7 @@ void usage() {
                          "--expert-pcie [--coalesce-expert-dma | --pipeline-expert-dma | --pipeline-expert-dma-query] "
                          "[--expert-slots N --expert-profile PATH "
                          "[--expert-swaps N [--expert-swap-retain-heat] [--expert-swap-multi]]]] [--eos-ids IDS] "
-                         "[--measure-prefill] [--measure-snapshot] [--time-service [--measure-verify-layers [--measure-verify-dma]]] [--defer-state-checks] [--fast-snapshot-crc] "
+                         "[--measure-prefill] [--measure-snapshot] [--time-service [--measure-first-token] [--measure-verify-layers [--measure-verify-dma]]] [--defer-state-checks] [--fast-snapshot-crc] "
                          "[--reuse-checkpoint [--pin-checkpoint-gdn]] [--snapshot-views] [--overlap-snapshot-check [--async-checkpoint-gdn]] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
 }
@@ -107,6 +107,7 @@ void parse_arguments(int argc, char** argv, Options& o, std::string& profile, st
         if (key == "--measure-prefill") { o.service.measure_prefill = true; continue; }
         if (key == "--measure-snapshot") { o.service.measure_snapshot = true; continue; }
         if (key == "--time-service") { o.service.time_service = true; continue; }
+        if (key == "--measure-first-token") { o.service.measure_first_token = true; continue; }
         if (key == "--measure-verify-layers") { o.service.measure_verify_layers = true; continue; }
         if (key == "--measure-verify-dma") { o.service.measure_verify_dma = true; continue; }
         if (key == "--coalesce-expert-dma" || key == "--pipeline-expert-dma" || key == "--pipeline-expert-dma-query") {
@@ -207,9 +208,12 @@ void validate_serve(Options& o, int64_t n, const std::string& profile) {
         throw std::invalid_argument("--overlap-snapshot-check requires --serve --reuse-checkpoint --snapshot-views");
     if (o.service.async_checkpoint_gdn && (!o.service.pin_checkpoint_gdn || !o.service.overlap_snapshot_check))
         throw std::invalid_argument("--async-checkpoint-gdn requires --pin-checkpoint-gdn --overlap-snapshot-check");
+    if (o.service.measure_first_token && (!o.serve || !o.service.time_service))
+        throw std::invalid_argument("--measure-first-token requires --serve --time-service");
     if (!o.serve && (!o.service.eos.empty() || o.service.defer_checks || o.service.fast_snapshot_crc ||
                      o.service.reuse_checkpoint || o.service.pin_checkpoint_gdn || o.service.snapshot_views || o.service.measure_prefill ||
-                     o.service.measure_snapshot || o.service.time_service || o.service.measure_verify_layers ||
+                     o.service.measure_snapshot || o.service.time_service || o.service.measure_first_token ||
+                     o.service.measure_verify_layers ||
                      o.service.overlap_snapshot_check || o.service_fault != parity::ServiceFault::None))
         throw std::invalid_argument("service options require --serve");
     if (o.service.pin_checkpoint_gdn && !o.service.reuse_checkpoint)

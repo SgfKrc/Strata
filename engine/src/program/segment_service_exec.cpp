@@ -258,6 +258,11 @@ void Stage::reset() {
     commits = chunks = cancels = timeouts = 0;
     state_checks = state_check_ns = client_ack_ns = 0;
     verify_ns = commit_ns = 0;
+    first_init_prompt_ns = first_prefill_run_ns = first_begin_windows_ns = 0;
+    verify_first2_ns[0] = verify_first2_ns[1] = 0;
+    verify_first2_calls = 0;
+    first_prefill_hello_ns = first_prefill_head_ns = first_prefill_drain_ns = 0;
+    first_token_time = {};
     window.reset_verify_layer_timers();
     wait_start_ms = host_start_ms = 0;
     fit = uploads = 0;
@@ -379,6 +384,8 @@ void gap_trace_request(Stage& stage, uint64_t epoch, const char* role) {
 }
 
 void Stage::verify(const Tokens& ids, std::span<const float> input, std::span<int32_t> predictions) {
+    const bool first_token_timed = measure_first_token && verify_first2_calls < 2;
+    const auto first_token_started = first_token_timed ? Clock::now() : Clock::time_point{};
     auto window_verify = [&] {
         prepare_swaps();
         const auto started = time_service ? Clock::now() : Clock::time_point{};
@@ -479,6 +486,7 @@ void Stage::verify(const Tokens& ids, std::span<const float> input, std::span<in
     } else {
         window_verify();
     }
+    if (first_token_timed) verify_first2_ns[verify_first2_calls++] = elapsed_ns(first_token_started);
 }
 
 void Stage::cancel() {
@@ -514,7 +522,11 @@ void Stage::observe_rows(const Plan& plan, Result& rows, int64_t base) {
 }
 
 void Stage::init_prompt(const Plan& p, Prefill::ExternalHandoff handoff, Result* rows) {
-    if (!p.prefill) return;
+    const auto first_token_started = measure_first_token ? Clock::now() : Clock::time_point{};
+    if (!p.prefill) {
+        if (measure_first_token) first_init_prompt_ns += elapsed_ns(first_token_started);
+        return;
+    }
     prompt = std::make_unique<Prefill>();
     diag = PrefillDiag{};
     prompt->set_diag(&diag);
@@ -543,6 +555,7 @@ void Stage::init_prompt(const Plan& p, Prefill::ExternalHandoff handoff, Result*
         if (!hooks.prepare_layer) throw std::runtime_error("missing layer plan");
         if (!hooks.prepare_layer(*this, p, *prompt, err)) throw std::runtime_error(err);
     }
+    if (measure_first_token) first_init_prompt_ns += elapsed_ns(first_token_started);
 }
 
 void Stage::observe_boundary(std::span<const float> rows) {
@@ -552,7 +565,9 @@ void Stage::observe_boundary(std::span<const float> rows) {
 std::span<const float> Stage::chunk(const Plan& p, std::span<const int64_t> ids, std::span<const float> input) {
     if (p.super) {
         std::span<const float> output;
+        const auto run_started = measure_first_token ? Clock::now() : Clock::time_point{};
         check(prompt->run_external_lm(ids, history.size(), input, output, err), err);
+        if (measure_first_token) first_prefill_run_ns += elapsed_ns(run_started);
         if (p.service) observe_boundary(input.empty() ? output : input);
         history.insert(history.end(), ids.begin(), ids.end());
         const auto& stats = prompt->stats();
@@ -566,7 +581,9 @@ std::span<const float> Stage::chunk(const Plan& p, std::span<const int64_t> ids,
     const bool single = p.prefill <= p.chunk;
     if (!input.empty()) prompt->set_external_rows(input.data(), single);
     else prompt->force_chunk(p.chunk, single, false);
+    const auto run_started = measure_first_token ? Clock::now() : Clock::time_point{};
     check(prompt->run(ids.data(), ids.size(), history.size(), err), err);
+    if (measure_first_token) first_prefill_run_ns += elapsed_ns(run_started);
     if (measure_prefill && !input.empty()) observe_boundary(input);
     history.insert(history.end(), ids.begin(), ids.end());
     const auto& stats = prompt->stats();
@@ -595,6 +612,7 @@ void Stage::finish_layer(const Plan& plan, Result* reference) {
 }
 
 void Stage::begin_windows() {
+    const auto first_token_started = measure_first_token ? Clock::now() : Clock::time_point{};
     if (gpu) {
         gpu->stats.misses = prompt ? prompt->stats().experts_streamed : 0;
         gpu->stats.hits = prompt ? prompt->stats().experts_resident : 0;
@@ -616,6 +634,7 @@ void Stage::begin_windows() {
         wait_start_ms = window.layer_wait_ms();
         host_start_ms = window.layer_host_ms();
     }
+    if (measure_first_token) first_begin_windows_ns += elapsed_ns(first_token_started);
 }
 
 void Stage::commit(const Tokens& ids, uint32_t keep, Result* got) {
@@ -707,7 +726,14 @@ void Peer::barrier(Op op) {
 }
 
 void Peer::start(const History& prompt, Result* expected) {
-    call(Op::Hello, 0, hello(plan));
+    if (tail.measure_first_token) {
+        auto request = hello(plan);
+        const auto started = Clock::now();
+        call(Op::Hello, 0, std::move(request));
+        tail.first_prefill_hello_ns += elapsed_ns(started);
+    } else {
+        call(Op::Hello, 0, hello(plan));
+    }
     if (plan.prefill) {
         Result got(expected ? plan.prefill : 0, plan.chunk, plan.residual / 4, true);
         tail.init_prompt(plan, {}, expected ? &got : nullptr);
@@ -717,7 +743,9 @@ void Peer::start(const History& prompt, Result* expected) {
             Bytes data(count * 4);
             for (uint32_t row = 0; row < count; ++row) put<int32_t>(data, row * 4, int32_t(prompt[pos + row]));
             std::vector<float> rows(size_t(count) * plan.residual / sizeof(float));
+            const auto started = tail.measure_first_token ? Clock::now() : Clock::time_point{};
             auto hidden = call(Op::Prefill, count, std::move(data), rows);
+            if (tail.measure_first_token) tail.first_prefill_head_ns += elapsed_ns(started);
             if (!plan.super) std::memcpy(rows.data(), hidden.data(), hidden.size());
             if (observe) {
                 got = Result(count, plan.chunk, plan.residual / 4, true);
@@ -740,7 +768,9 @@ void Peer::start(const History& prompt, Result* expected) {
             tail.finish_layer(plan, expected);
             if (expected) tail.hlen = residual_checksum(got.output.data);
         }
+        const auto drain_started = tail.measure_first_token ? Clock::now() : Clock::time_point{};
         barrier(Op::Drain);
+        if (tail.measure_first_token) tail.first_prefill_drain_ns += elapsed_ns(drain_started);
     }
     tail.begin_windows();
 }
@@ -978,6 +1008,13 @@ void generate(Peer& peer, const service::Request& request, const service::Option
         timing.close_ns = elapsed_ns(previous, closed);
         timing.service_ns = elapsed_ns(started, closed);
         require(timing.window_ns.size() == log.cursor(), "incomplete window timing");
+    }
+    if (options.measure_first_token) {
+        timing.first_prefill_hello_ns = tail.first_prefill_hello_ns;
+        timing.first_prefill_head_ns = tail.first_prefill_head_ns;
+        timing.first_prefill_drain_ns = tail.first_prefill_drain_ns;
+        if (tail.first_token_time != Clock::time_point{})
+            timing.first_token_ns = elapsed_ns(started, tail.first_token_time);
     }
     round.finish = finish;
     round.cursor = log.cursor();

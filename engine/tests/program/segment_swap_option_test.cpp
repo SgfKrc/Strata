@@ -271,6 +271,15 @@ int main(int argc, char** argv) {
                     assets + " --serve --loopback 0 --expert-pcie --expert-slots 128 --expert-profile x --expert-swaps 4 --measure-verify-layers",
                     "--measure-verify-layers requires --time-service", errpath,
                     "swap verify layer measurement without --time-service");
+    expect_rejected(probe, assets + " --measure-first-token",
+                    "--measure-first-token requires --serve --time-service", errpath,
+                    "first-token timing without --serve");
+    expect_rejected(probe, assets + " --measure-first-token --time-service",
+                    "--measure-first-token requires --serve --time-service", errpath,
+                    "first-token timing without --serve but with --time-service");
+    expect_rejected(probe, assets + " --serve --loopback 0 --measure-first-token",
+                    "--measure-first-token requires --serve --time-service", errpath,
+                    "first-token timing without --time-service");
     expect_rejected(probe, assets + " --overlap-snapshot-check",
                     "--overlap-snapshot-check requires --serve --reuse-checkpoint --snapshot-views", errpath,
                     "overlap snapshot check without --serve");
@@ -302,6 +311,7 @@ int main(int argc, char** argv) {
                                   " --expert-swap-retain-heat --expert-swap-multi",
                                   " --coalesce-expert-dma", " --time-service --measure-verify-layers --measure-verify-dma",
                                   " --pipeline-expert-dma", " --pipeline-expert-dma --time-service --measure-verify-layers --measure-verify-dma",
+                                  " --pipeline-expert-dma --time-service --measure-first-token",
                                   " --pipeline-expert-dma-query", " --pipeline-expert-dma-query --time-service --measure-verify-layers --measure-verify-dma",
                                   " --measure-verify-layers --time-service", " --reuse-checkpoint --pin-checkpoint-gdn"}) {
             const std::string args = positive + extra;
@@ -332,6 +342,8 @@ int main(int argc, char** argv) {
         }
     }
     for (const char* extra : {"--measure-verify-layers --time-service",
+                              "--time-service --measure-first-token",
+                              "--time-service --measure-first-token --reuse-checkpoint --snapshot-views --overlap-snapshot-check",
                               "--reuse-checkpoint --pin-checkpoint-gdn --snapshot-views --overlap-snapshot-check --async-checkpoint-gdn",
                               "--reuse-checkpoint --snapshot-views --overlap-snapshot-check",
                               "--reuse-checkpoint --snapshot-views --overlap-snapshot-check --measure-snapshot"}) {

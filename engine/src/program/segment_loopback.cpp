@@ -22,14 +22,22 @@ using namespace wire;
 
 uint64_t route_digest(std::span<const prefill::LmLayer> trace, int64_t begin, int64_t end, int64_t rows);
 
-void print_timing(const ServiceTiming& timing) {
+void print_timing(const ServiceTiming& timing, bool measure_first_token) {
     std::printf(",\"prefill_ns\":%llu", (unsigned long long) timing.prefill_ns);
-    if (timing.window_ns.empty()) return;
-    std::printf(",\"service_ns\":%llu,\"close_ns\":%llu,\"window_ns\":[",
-                (unsigned long long) timing.service_ns, (unsigned long long) timing.close_ns);
-    for (size_t index = 0; index < timing.window_ns.size(); ++index)
-        std::printf("%s%llu", index ? "," : "", (unsigned long long) timing.window_ns[index]);
-    std::printf("]");
+    if (!timing.window_ns.empty()) {
+        std::printf(",\"service_ns\":%llu,\"close_ns\":%llu,\"window_ns\":[",
+                    (unsigned long long) timing.service_ns, (unsigned long long) timing.close_ns);
+        for (size_t index = 0; index < timing.window_ns.size(); ++index)
+            std::printf("%s%llu", index ? "," : "", (unsigned long long) timing.window_ns[index]);
+        std::printf("]");
+    }
+    if (measure_first_token)
+        std::printf(",\"first_prefill_hello_ns\":%llu,\"first_prefill_head_ns\":%llu,"
+                    "\"first_prefill_drain_ns\":%llu,\"first_token_ns\":%llu",
+                    (unsigned long long) timing.first_prefill_hello_ns,
+                    (unsigned long long) timing.first_prefill_head_ns,
+                    (unsigned long long) timing.first_prefill_drain_ns,
+                    (unsigned long long) timing.first_token_ns);
 }
 
 void print_snapshot_read(const SnapshotReadStats& stats) {
@@ -90,6 +98,14 @@ void print_done(const Stage& stage, const Plan& plan, const Channel& channel, un
                     (unsigned long long) ((stage.window.layer_wait_ms() - stage.wait_start_ms) * 1e6),
                     (unsigned long long) ((stage.window.layer_host_ms() - stage.host_start_ms) * 1e6));
     }
+    if (stage.measure_first_token)
+        std::printf(",\"first_init_prompt_ns\":%llu,\"first_prefill_run_ns\":%llu,"
+                    "\"first_begin_windows_ns\":%llu,\"verify_first2_ns\":[%llu,%llu]",
+                    (unsigned long long) stage.first_init_prompt_ns,
+                    (unsigned long long) stage.first_prefill_run_ns,
+                    (unsigned long long) stage.first_begin_windows_ns,
+                    (unsigned long long) stage.verify_first2_ns[0],
+                    (unsigned long long) stage.verify_first2_ns[1]);
     if (stage.measure_verify_layers) {
         // Per-source-layer request deltas: wait is ms_wait, pool is ms_pool (the host mapping).
         // Arrays are accumulated in double milliseconds, reset at begin_windows, and converted per
@@ -123,7 +139,7 @@ void print_done(const Stage& stage, const Plan& plan, const Channel& channel, un
         }
         std::printf("]");
     }
-    if (timing) print_timing(*timing);
+    if (timing) print_timing(*timing, finish && stage.measure_first_token);
     if (finish) std::printf(",\"finish\":\"%s\",\"cursor\":%zu,\"client_ack_ns\":%llu",
                             finish, cursor, (unsigned long long) stage.client_ack_ns);
     else std::printf(",\"cancels\":%u,\"snapshots\":%u,\"snapshot_ns\":%llu,\"snapshot_read_ns\":%llu,"
@@ -615,6 +631,8 @@ void serve(Stage& stage, Plan& plan, Channel& channel, Session session, const se
                 std::printf("T %d %llu %zu\n", id, (unsigned long long) epoch, index);
                 if (std::fflush(stdout)) return false;
                 const auto started = Clock::now();
+                if (stage.measure_first_token && stage.first_token_time == Clock::time_point{})
+                    stage.first_token_time = started;
                 stop = service::stop(service::line(std::cin, 64), epoch, index);
                 stage.client_ack_ns += elapsed_ns(started);
                 return true;
@@ -784,6 +802,7 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
     bind_layer_hooks(stage, !layer && options.measure_prefill ? &ordinary : layer);
     stage.measure_prefill = options.measure_prefill;
     stage.time_service = options.time_service;
+    stage.measure_first_token = options.measure_first_token;
     stage.measure_verify_layers = options.measure_verify_layers;
     stage.measure_verify_dma = options.measure_verify_dma;
     stage.expert_dma = options.expert_dma;

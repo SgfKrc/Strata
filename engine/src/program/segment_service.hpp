@@ -38,6 +38,12 @@ struct Options {
     // default, and absent from the report unless enabled.
     bool measure_verify_layers = false;
     bool measure_verify_dma = false;
+    // Opt-in first-token timing (first_init_prompt_ns / first_prefill_run_ns /
+    // first_begin_windows_ns / verify_first2_ns, plus tail-only first_prefill_* and
+    // first_token_ns); accepted only with --serve --time-service, off by default, and absent
+    // from the report unless enabled. Records wall clock only: no scheduling, sync, CRC,
+    // snapshot, recovery or protocol change.
+    bool measure_first_token = false;
     ExpertDma expert_dma = ExpertDma::Blobs;
     // Fixed-GPU service swap-in (explicit opt-in): per-round same-layer swap limit; 0 keeps the
     // static service byte-for-byte. The cache slots are a process-lifetime resource; only the
