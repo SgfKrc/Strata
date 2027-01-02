@@ -24,7 +24,28 @@ static bool failed_with(const std::string& got, const std::string& want, const c
     return ok;
 }
 
+static void check_swap_plan() {
+    const std::vector<float> heat{0, 0, 9, 9, 9, 9, 0, 0, 2, 4, 4, 3, 1, 2, 0, 5, 2, 1};
+    const std::vector<int32_t> slots{0, 1, -1, -1, -1, -1, 5, 4, 3, -1, -1, -1, 8, 7, 6, -1, -1, -1};
+    std::vector<SegmentWindow::Swap> batch;
+    const auto plan = [&](int limit, bool multi) {
+        return SegmentWindow::plan_swaps(heat, slots, {1, 3}, 6, limit, multi, batch);
+    };
+    expect(plan(5, false) && batch.size() == 2 && batch[0].layer == 2 && batch[0].gain == 5 &&
+           batch[1].layer == 1 && batch[1].in_e == 3 && batch[1].out_e == 0, "single winner per layer");
+    expect(plan(5, true) && batch.size() == 3 && batch[0].slot == 6 && batch[1].slot == 5 &&
+           batch[2].slot == 4 && batch[2].in_e == 4 && batch[2].out_e == 1 && batch[2].out_layer == 1,
+           "multi pairs distinct slots in heat and ID order, stops below the margin");
+    expect(plan(2, true) && batch.size() == 2 && batch[0].slot == 6 && batch[1].slot == 5,
+           "segment limit cuts across layers and ties");
+    expect(!plan(0, true) && batch.empty(), "reject a zero budget without leaving a stale plan");
+    expect(!SegmentWindow::plan_swaps(heat, slots, {0, 4}, 6, 1, true, batch), "reject truncated heat");
+    expect(SegmentWindow::plan_swaps(std::vector<float>(heat.size(), 1), slots, {0, 3}, 6, 2, true, batch)
+           && batch.empty(), "one use never promotes a candidate");
+}
+
 int main() {
+    check_swap_plan();
     SegmentWindow window;
     std::string err;
     expect(window.idle() && window.position() == 0, "a fresh window is idle at position 0");

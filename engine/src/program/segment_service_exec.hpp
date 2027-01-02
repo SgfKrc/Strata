@@ -81,11 +81,14 @@ struct GpuExpertView {
     int64_t gpu = 0, cpu = 0, cache_hits = 0;
     uint64_t bounce_bytes = 0, gather_ns = 0, decode_dma_bytes = 0, decode_file_bytes = 0;
     std::vector<int64_t> decode_uploads;
-    // Per-request swap increments, printed only when swap_limit > 0 so the swap-off JSON is unchanged.
-    int swap_limit = 0;
-    unsigned swap_rounds = 0;
-    int64_t swap_fills = 0;
-    uint64_t swap_bytes = 0, swap_file_bytes = 0, swap_issue_ns = 0, swap_wait_ns = 0;
+    std::vector<std::string> prompt_masks;
+};
+
+struct SwapStats {
+    unsigned rounds = 0;
+    int64_t fills = 0;
+    uint64_t bytes = 0, file_bytes = 0, map_bytes = 0;
+    uint64_t issue_ns = 0, publish_ns = 0, wait_ns = 0;
 };
 
 struct GpuExperts {
@@ -97,13 +100,12 @@ struct GpuExperts {
     uint64_t before_prompt = 0, before_decode = 0;
     int swap_limit = 0;
     unsigned swap_commits = 0;  // last per-request committed-window count that ran a swap round
-    unsigned swap_rounds = 0;
-    int64_t swap_fills = 0;
-    uint64_t swap_bytes = 0, swap_file_bytes = 0, swap_issue_ns = 0, swap_wait_ns = 0;
+    bool swap_multi = false;
+    SwapStats swaps;
     GpuExpertView view;
 
     const core::ExpertCache* cache() const { return stats.slots ? &experts.cache : nullptr; }
-    bool open(Plan& plan, LayerSegment& segment, const Ranking& ranking, int swaps, std::string& err);
+    bool open(Plan& plan, LayerSegment& segment, const Ranking& ranking, const service::Options& options, std::string& err);
     // One queue_swaps(swap_limit) + resolve_swaps(true) round at the committed-window cadence.
     // Updates the host mirror (residency/selected), fills, swap bytes and timings. Any false
     // return is fatal for the window and the probe: the cache/heat state may be partially

@@ -29,6 +29,7 @@ struct Options {
     // heat table (dispatch_.usage) is per request unless swap_retain_heat is set.
     int expert_swaps = 0;
     bool swap_retain_heat = false;
+    bool swap_multi = false;
 };
 
 template<class T> T number(std::string_view text) {

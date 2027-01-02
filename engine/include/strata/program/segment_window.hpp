@@ -49,8 +49,11 @@ public:
     bool check_dispatch(int64_t windows, std::string& err) const;
     using Swap = core::async_promo::PromoSwap;
     bool enable_swaps(core::ExpertCache& cache, std::string& err);
-    bool queue_swaps(int limit, std::string& err);
+    static bool plan_swaps(std::span<const float> usage, std::span<const int32_t> residency, SegmentRange range,
+                           int64_t experts, int limit, bool multi, std::vector<Swap>& batch);
+    bool queue_swaps(int limit, std::string& err, bool multi = false);
     std::span<const Swap> queued() const { return pending_; }
+    size_t swap_map_bytes() const;
     bool resolve_swaps(bool publish, std::string& err, uint64_t* wait_ns = nullptr);
     // Zero the adaptive heat counters only. The cache slots and their residency stay in place:
     // the ExpertCache is a process-lifetime resource, and request boundaries may isolate its

@@ -73,7 +73,7 @@ void usage() {
                          "| --recover clean|reconnect|cancel-first|cancel] | "
                          "--serve [--super N [--tail-super N] [--frame-bytes N] | "
                          "--expert-pcie [--expert-slots N --expert-profile PATH "
-                         "[--expert-swaps N [--expert-swap-retain-heat]]]] [--eos-ids IDS] "
+                         "[--expert-swaps N [--expert-swap-retain-heat] [--expert-swap-multi]]]] [--eos-ids IDS] "
                          "[--measure-prefill] [--measure-snapshot] [--time-service] [--defer-state-checks] [--fast-snapshot-crc] "
                          "[--reuse-checkpoint] [--snapshot-views] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
@@ -99,6 +99,7 @@ void parse_arguments(int argc, char** argv, Options& o, std::string& profile, st
         if (key == "--pin-experts") { o.host.pin_experts = true; continue; }
         if (key == "--serve") { o.serve = true; continue; }
         if (key == "--expert-swap-retain-heat") { o.service.swap_retain_heat = true; continue; }
+        if (key == "--expert-swap-multi") { o.service.swap_multi = true; continue; }
         if (key == "--measure-prefill") { o.service.measure_prefill = true; continue; }
         if (key == "--measure-snapshot") { o.service.measure_snapshot = true; continue; }
         if (key == "--time-service") { o.service.time_service = true; continue; }
@@ -200,6 +201,8 @@ void validate_serve(Options& o, int64_t n, const std::string& profile) {
         throw std::invalid_argument("expert PCIe needs ordinary --serve or cached --windows without loan or parity");
     if (o.service.swap_retain_heat && (!o.serve || !o.host.swaps))
         throw std::invalid_argument("--expert-swap-retain-heat requires --serve with --expert-swaps");
+    if (o.service.swap_multi && (!o.serve || !o.host.swaps))
+        throw std::invalid_argument("--expert-swap-multi requires --serve with --expert-swaps");
     if (o.serve && o.host.swaps &&
         (!o.host.pcie || !o.slots || profile.empty() || o.host.loan || o.host.budget || o.host.swaps > o.slots))
         throw std::invalid_argument("service swaps require --expert-pcie with --expert-slots, --expert-profile and "

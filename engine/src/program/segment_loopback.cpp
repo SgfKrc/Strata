@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <charconv>
 #include <cstdio>
 #include <cstring>
@@ -173,6 +174,11 @@ void bind_layer_hooks(Stage& stage, LayerCheck* layer) {
             for (const auto& record : s.trace) {
                 for (const auto& upload : record.uploads) s.prefill_bytes += upload.second;
                 s.layer_flow.emplace_back(record.uploads.size(), route_digest({&record, 1}, begin, end, executed));
+                if (s.gpu && s.gpu->cache()) {
+                    std::bitset<core::kCompiledGeometry.n_expert> used;
+                    for (auto expert : record.ids) used.set(expert);
+                    s.gpu->view.prompt_masks.push_back(used.to_string());
+                }
             }
         }
         s.trace.clear();
@@ -608,12 +614,20 @@ void GpuExperts::report(const Plan& plan, const LayerSegment& segment, bool firs
     for (size_t index = 0; index < v.decode_uploads.size(); ++index)
         std::printf("%s%lld", index ? "," : "", (long long) v.decode_uploads[index]);
     std::printf("]");
-    if (v.swap_limit > 0) {
+    if (!v.prompt_masks.empty()) {
+        std::printf(",\"prompt_masks\":[");
+        for (size_t index = 0; index < v.prompt_masks.size(); ++index)
+            std::printf("%s\"%s\"", index ? "," : "", v.prompt_masks[index].c_str());
+        std::printf("]");
+    }
+    if (swap_limit > 0) {
         std::printf(",\"swap_limit\":%d,\"swap_rounds\":%u,\"swap_fills\":%lld,\"swap_bytes\":%llu,"
-                    "\"swap_file_bytes\":%llu,\"swap_issue_ns\":%llu,\"swap_wait_ns\":%llu",
-                    v.swap_limit, v.swap_rounds, (long long) v.swap_fills, (unsigned long long) v.swap_bytes,
-                    (unsigned long long) v.swap_file_bytes, (unsigned long long) v.swap_issue_ns,
-                    (unsigned long long) v.swap_wait_ns);
+                    "\"swap_file_bytes\":%llu,\"swap_issue_ns\":%llu,\"swap_wait_ns\":%llu,"
+                    "\"swap_multi\":%s,\"map_bytes\":%llu,\"swap_publish_ns\":%llu",
+                    swap_limit, swaps.rounds, (long long) swaps.fills, (unsigned long long) swaps.bytes,
+                    (unsigned long long) swaps.file_bytes, (unsigned long long) swaps.issue_ns,
+                    (unsigned long long) swaps.wait_ns, swap_multi ? "true" : "false",
+                    (unsigned long long) swaps.map_bytes, (unsigned long long) swaps.publish_ns);
     }
     std::printf("}");
 }
@@ -740,7 +754,7 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
     p.model = stage.open(base, cut, !port);
     if (gpu_experts) {
         auto& gpu = stage.gpu.emplace();
-        if (!gpu.open(p, stage.segment, *gpu_experts, options.expert_swaps, stage.err))
+        if (!gpu.open(p, stage.segment, *gpu_experts, options, stage.err))
             throw std::runtime_error(stage.err);
     }
     if (serving) serve(stage, p, ch, session, options, fault, !port);

@@ -179,6 +179,7 @@ struct SwapTrial {
             if (plan(window) != batch) return fail(err, "cancel changed swap plan");
         }
         issue_ns += issue;
+        map_bytes += window.swap_map_bytes();
         start = Clock::now();
         if (!window.resolve_swaps(true, err, window.expert_dma() ? &wait_ns : nullptr)) return false;
         publish_ns += elapsed_ns(start);
@@ -195,7 +196,6 @@ struct SwapTrial {
         }
         bytes += payload;
         fills += batch.size();
-        if (!batch.empty()) map_bytes += (stage.seg.layer_end() - stage.seg.layer_begin()) * count * sizeof(int32_t);
         rounds.push_back(std::move(batch));
         file_bytes += stage.seg.expert_storage().file_bytes - before;
         return timed || window.check_residency(residency, err);

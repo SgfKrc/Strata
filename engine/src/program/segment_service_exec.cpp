@@ -10,8 +10,11 @@
 
 namespace strata::program::parity {
 
-bool GpuExperts::open(Plan& plan, LayerSegment& segment, const Ranking& ranking, int swaps, std::string& err) {
-    if (swaps < 0 || (swaps > 0 && ranking.empty())) {
+bool GpuExperts::open(Plan& plan, LayerSegment& segment, const Ranking& ranking, const service::Options& options,
+                      std::string& err) {
+    swap_limit = options.expert_swaps;
+    swap_multi = options.swap_multi;
+    if (swap_limit < 0 || (swap_limit > 0 && ranking.empty()) || (swap_multi && !swap_limit)) {
         err = "service swaps require static slot experts";
         return false;
     }
@@ -25,13 +28,12 @@ bool GpuExperts::open(Plan& plan, LayerSegment& segment, const Ranking& ranking,
         }
         plan.placement = placement.digest();
         if (!experts.fill(segment, ranking, plan.expert_slots, stats, err)) return false;
-        if (swaps > stats.slots) {
+        if (swap_limit > stats.slots) {
             err = "service swap limit exceeds the segment slots";
             return false;
         }
     }
     initial_selected = experts.selected;
-    swap_limit = swaps;
     before_prompt = segment.expert_storage().file_bytes;
     previous.uploads.resize(segment.layer_end() - segment.layer_begin());
     return true;
@@ -57,10 +59,11 @@ bool GpuExperts::swap_round(SegmentWindow& window, LayerSegment& segment, std::s
     };
     const auto before_file = segment.expert_storage().file_bytes;
     const auto started = Clock::now();
-    if (!window.queue_swaps(swap_limit, err)) return false;
+    if (!window.queue_swaps(swap_limit, err, swap_multi)) return false;
     const auto issue_ns = elapsed_ns(started);
     struct SwapRecord { int32_t layer, out_e, in_e, slot; };
     std::vector<SwapRecord> batch;
+    batch.reserve(window.queued().size());
     uint64_t bytes = 0;
     for (const auto& swap : window.queued()) {
         const bool valid = swap.out_layer == swap.layer && swap.layer >= segment.layer_begin() &&
@@ -75,8 +78,10 @@ bool GpuExperts::swap_round(SegmentWindow& window, LayerSegment& segment, std::s
         batch.push_back({swap.layer, swap.out_e, swap.in_e, swap.slot});
         bytes += kernels::cpu::expert_layout().blob_bytes(swap.layer);
     }
-    uint64_t wait_ns = 0;
-    if (!window.resolve_swaps(true, err, &wait_ns)) return false;
+    const auto mapping = window.swap_map_bytes();
+    const auto publishing = Clock::now();
+    if (!window.resolve_swaps(true, err, &swaps.wait_ns)) return false;
+    swaps.publish_ns += elapsed_ns(publishing);
     for (const auto& swap : batch) {
         experts.selected[(size_t) swap.slot] = {swap.layer, swap.in_e};
         experts.residency[(size_t) swap.layer * count + swap.out_e] = core::kNotResident;
@@ -87,12 +92,12 @@ bool GpuExperts::swap_round(SegmentWindow& window, LayerSegment& segment, std::s
         err = "service swap: source bytes moved backwards";
         return false;
     }
-    ++swap_rounds;
-    swap_fills += (int64_t) batch.size();
-    swap_bytes += bytes;
-    swap_file_bytes += after_file - before_file;
-    swap_issue_ns += issue_ns;
-    swap_wait_ns += wait_ns;
+    ++swaps.rounds;
+    swaps.fills += (int64_t) batch.size();
+    swaps.bytes += bytes;
+    swaps.map_bytes += mapping;
+    swaps.file_bytes += after_file - before_file;
+    swaps.issue_ns += issue_ns;
     stats.fills += (int64_t) batch.size();
     return true;
 }
@@ -105,12 +110,11 @@ std::string GpuExperts::verify(const Plan& plan, LayerSegment& segment, const Se
     const auto& dispatch = window.dispatch();
     const auto& current = *window.expert_dma();
     const auto after = segment.expert_storage();
-    const bool swaps = swap_limit > 0;
     bool traffic = after.resident_bytes || after.ram_reads || before_prompt > before_decode ||
                    after.file_bytes < before_decode ||
-                   after.file_bytes - before_decode != current.bytes - previous.bytes + (swaps ? swap_file_bytes : 0) ||
+                   after.file_bytes - before_decode != current.bytes - previous.bytes + swaps.file_bytes ||
                    (cache() && cache()->fills() != stats.fills);
-    if (swaps) {
+    if (swap_limit > 0) {
         traffic = traffic || current.bytes < previous.bytes || current.uploads.size() != previous.uploads.size();
         if (!traffic)
             for (size_t index = 0; index < current.uploads.size(); ++index)
@@ -136,21 +140,10 @@ std::string GpuExperts::verify(const Plan& plan, LayerSegment& segment, const Se
     view.decode_uploads.resize(current.uploads.size());
     for (size_t index = 0; index < current.uploads.size(); ++index)
         view.decode_uploads[index] = current.uploads[index] - previous.uploads[index];
-    view.swap_limit = swap_limit;
-    view.swap_rounds = swap_rounds;
-    view.swap_fills = swap_fills;
-    view.swap_bytes = swap_bytes;
-    view.swap_file_bytes = swap_file_bytes;
-    view.swap_issue_ns = swap_issue_ns;
-    view.swap_wait_ns = swap_wait_ns;
     previous = current;
     entries = dispatch.experts;
     hits = dispatch.cache_hits;
     before_prompt = after.file_bytes;
-    // The swap ledger above is this request's delta; the next request starts from zero.
-    swap_rounds = 0;
-    swap_fills = 0;
-    swap_bytes = swap_file_bytes = swap_issue_ns = swap_wait_ns = 0;
     return {};
 }
 
@@ -158,7 +151,11 @@ void Stage::reset() {
     check(window.restart(0, err) && segment.reset_session(err), err);
     // Request heat mode forgets only the heat table; cache slots and their residents persist.
     if (!swap_retain_heat) window.clear_heat();
-    if (gpu) gpu->swap_commits = 0;
+    if (gpu) {
+        gpu->swap_commits = 0;
+        gpu->swaps = {};
+        gpu->view.prompt_masks.clear();
+    }
     history.clear();
     saved = {};
     snapshot_kv = {};

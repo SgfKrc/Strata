@@ -267,31 +267,60 @@ void SegmentWindow::clear_heat() {
     if (!dispatch_.usage.empty()) std::fill(dispatch_.usage.begin(), dispatch_.usage.end(), 0.0f);
 }
 
-bool SegmentWindow::queue_swaps(int limit, std::string& err) {
+bool SegmentWindow::plan_swaps(std::span<const float> usage, std::span<const int32_t> residency, SegmentRange range,
+                               int64_t experts, int limit, bool multi, std::vector<Swap>& batch) {
+    batch.clear();
+    if (experts <= 0 || experts > core::kCompiledGeometry.n_expert || limit <= 0 ||
+        range.begin < 0 || range.end <= range.begin || range.end > core::kCompiledGeometry.n_layers ||
+        usage.size() != residency.size() || usage.size() < size_t(range.end * experts)) return false;
+    std::array<int32_t, core::kCompiledGeometry.n_expert> hot, cold;
+    for (int32_t layer = int32_t(range.begin); layer < range.end; ++layer) {
+        const auto* heat = usage.data() + layer * experts;
+        const auto* slots = residency.data() + layer * experts;
+        int candidates = 0, victims = 0;
+        for (int32_t expert = 0; expert < experts; ++expert) {
+            if (slots[expert] >= 0) cold[victims++] = expert;
+            else if (heat[expert] >= 2.0f) hot[candidates++] = expert;
+        }
+        const auto pairs = std::min({candidates, victims, multi ? limit : 1});
+        if (!pairs) continue;
+        std::partial_sort(hot.begin(), hot.begin() + pairs, hot.begin() + candidates, [heat](int left, int right) {
+            return heat[left] != heat[right] ? heat[left] > heat[right] : left < right;
+        });
+        std::partial_sort(cold.begin(), cold.begin() + pairs, cold.begin() + victims, [heat](int left, int right) {
+            return heat[left] != heat[right] ? heat[left] < heat[right] : left < right;
+        });
+        for (int rank = 0; rank < pairs; ++rank) {
+            const auto incoming = hot[rank], outgoing = cold[rank];
+            if (!core::async_promo::beats_victim(heat[incoming], 1, heat[outgoing], 1, 1.5f, 1.0f)) break;
+            batch.push_back({heat[incoming] - heat[outgoing], layer, incoming, layer, outgoing, slots[outgoing]});
+        }
+    }
+    const auto take = std::min(batch.size(), size_t(limit));
+    std::partial_sort(batch.begin(), batch.begin() + take, batch.end(), [](const Swap& left, const Swap& right) {
+        if (left.gain != right.gain) return left.gain > right.gain;
+        if (left.layer != right.layer) return left.layer < right.layer;
+        return left.in_e < right.in_e;
+    });
+    batch.resize(take);
+    return true;
+}
+
+size_t SegmentWindow::swap_map_bytes() const {
+    return pending_.empty() ? 0 : (seg_->layer_end() - seg_->layer_begin()) * dispatch_.n_expert * sizeof(int32_t);
+}
+
+bool SegmentWindow::queue_swaps(int limit, std::string& err, bool multi) {
     if (!adaptive_ || limit <= 0 || limit > adaptive_->slots()) {
         err = "window: invalid swap budget or cache";
         return false;
     }
     return cursor_.begin_update([&] {
-        pending_.clear();
-        const auto count = dispatch_.n_expert;
-        for (int32_t layer = (int32_t) seg_->layer_begin(); layer < seg_->layer_end(); ++layer) {
-            const auto* heat = dispatch_.usage.data() + layer * count;
-            const auto* slots = residency_.data() + layer * count;
-            int32_t hot = -1, cold = -1;
-            for (int32_t expert = 0; expert < count; ++expert) {
-                if (slots[expert] < 0) {
-                    if (heat[expert] >= 2.0f && (hot < 0 || heat[expert] > heat[hot])) hot = expert;
-                } else if (cold < 0 || heat[expert] < heat[cold]) cold = expert;
-            }
-            if (hot >= 0 && cold >= 0 && core::async_promo::beats_victim(heat[hot], 1, heat[cold], 1, 1.5f, 1.0f))
-                pending_.push_back({heat[hot] - heat[cold], layer, hot, layer, cold, slots[cold]});
+        if (!plan_swaps(dispatch_.usage, residency_, {seg_->layer_begin(), seg_->layer_end()},
+                        dispatch_.n_expert, limit, multi, pending_)) {
+            err = "window: incompatible swap plan geometry";
+            return false;
         }
-        const auto take = std::min(pending_.size(), (size_t) limit);
-        std::partial_sort(pending_.begin(), pending_.begin() + take, pending_.end(), [](const Swap& left, const Swap& right) {
-            return left.gain != right.gain ? left.gain > right.gain : left.layer < right.layer;
-        });
-        pending_.resize(take);
         for (const auto& swap : pending_) {
             const auto bytes = kernels::cpu::expert_layout().blob_bytes(swap.layer);
             if (bytes > adaptive_->slot_capacity(swap.slot) || adaptive_->slot_of(swap.layer, swap.out_e) != swap.slot ||
@@ -335,7 +364,7 @@ bool SegmentWindow::resolve_swaps(bool publish, std::string& err, uint64_t* wait
             const auto begin = seg_->layer_begin() * dispatch_.n_expert;
             const auto end = seg_->layer_end() * dispatch_.n_expert;
             if (!pending_.empty() && cudaMemcpy(static_cast<int32_t*>(table_->base()) + begin, residency_.data() + begin,
-                                                (end - begin) * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                                                swap_map_bytes(), cudaMemcpyHostToDevice) != cudaSuccess) {
                 err = "window: cannot publish expert replacements";
                 return false;
             }

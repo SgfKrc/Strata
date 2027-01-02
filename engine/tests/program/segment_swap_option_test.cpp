@@ -226,6 +226,10 @@ int main(int argc, char** argv) {
                     "expected positive swaps per round", errpath, "zero swaps");
     expect_rejected(probe, assets + " --serve --loopback 0 --expert-pcie --expert-slots 128 --expert-profile x --expert-swap-retain-heat",
                     "--expert-swap-retain-heat requires", errpath, "retain heat without swaps");
+    expect_rejected(probe, assets + " --serve --loopback 0 --expert-pcie --expert-slots 128 --expert-profile x --expert-swap-multi",
+                    "--expert-swap-multi requires", errpath, "multi without swaps");
+    expect_rejected(probe, assets + " --windows --expert-slots 128 --expert-profile x --expert-swaps 4 --expert-swap-multi",
+                    "--expert-swap-multi requires", errpath, "multi outside --serve");
     expect_rejected(probe,
                     assets + " --windows --expert-slots 128 --expert-profile x --expert-swaps 4 --expert-swap-retain-heat",
                     "--expert-swap-retain-heat requires", errpath, "retain heat outside --serve");
@@ -239,31 +243,32 @@ int main(int argc, char** argv) {
     } else {
         const std::string positive = assets + " --serve --loopback 0 --expert-pcie --expert-slots 128 --expert-profile " +
             profile.string() + " --expert-swaps 4";
-        for (bool retain : {false, true}) {
-            const std::string args = positive + (retain ? " --expert-swap-retain-heat" : "");
+        for (const char* extra : {"", " --expert-swap-retain-heat", " --expert-swap-multi",
+                                  " --expert-swap-retain-heat --expert-swap-multi"}) {
+            const std::string args = positive + extra;
             const PositiveRun got = run_positive(probe, args, errpath);
             if (got.code != 1) {
                 ++failures;
                 std::printf("FAIL: legal swap command (%s) exit %d (want 1 after model open), not 2: %s\n",
-                            retain ? "retain" : "request", got.code, args.c_str());
+                            extra, got.code, args.c_str());
             }
             if (got.err.find("service swaps require") != std::string::npos ||
                 got.err.find("--expert-swap-retain-heat requires") != std::string::npos ||
                 got.err.find("usage: segment_prefill_probe") != std::string::npos) {
                 ++failures;
                 std::printf("FAIL: legal swap command (%s) was rejected at argument parsing\nstderr: %s\n",
-                            retain ? "retain" : "request", got.err.c_str());
+                            extra, got.err.c_str());
             }
             if (got.err.find("segment: reading the model geometry") == std::string::npos &&
                 got.err.find("cannot open") == std::string::npos) {
                 ++failures;
                 std::printf("FAIL: legal swap command (%s) lacks model/asset error\nstderr: %s\n",
-                            retain ? "retain" : "request", got.err.c_str());
+                            extra, got.err.c_str());
             }
             if (got.out.find("PORT ") == std::string::npos) {
                 ++failures;
                 std::printf("FAIL: legal swap command (%s) did not reach the loopback listener\nstdout: %s\n",
-                            retain ? "retain" : "request", got.out.c_str());
+                            extra, got.out.c_str());
             }
         }
     }
