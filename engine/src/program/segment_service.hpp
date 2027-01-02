@@ -24,6 +24,7 @@ struct Options {
     // Stage::verify returns. Requires --serve --reuse-checkpoint --snapshot-views; off keeps
     // the synchronous digest/CRC path and the old JSON byte-for-byte.
     bool overlap_snapshot_check = false;
+    bool async_checkpoint_gdn = false;
     // Observation-only sampling: it validates nothing and only collects layer_flow/prefill_bytes
     // from the passive observer. Layer-flow verification belongs to --super / explicit checks.
     // Window timing (service_ns/close_ns/window_ns) is controlled by time_service only.

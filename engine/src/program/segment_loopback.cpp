@@ -123,6 +123,8 @@ void print_done(const Stage& stage, const Plan& plan, const Channel& channel, un
         std::printf(",\"snapshot_critical_ns\":%llu,\"snapshot_wait_ns\":%llu",
                     (unsigned long long) stage.snapshot.critical_ns,
                     (unsigned long long) stage.snapshot.wait_ns);
+    if (!finish && stage.async_checkpoint_gdn)
+        std::printf(",\"snapshot_gdn_read_ns\":%llu", (unsigned long long) stage.snapshot.gdn_read_ns);
     if (!finish && stage.measure_snapshot) print_snapshot_read(stage.snapshot.detail);
     if (!finish && stage.gdn_pin)
         std::printf(",\"snapshot_pinned_bytes\":%llu", (unsigned long long) stage.gdn_pin->bytes());
@@ -776,6 +778,7 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
         stage.snapshot_views = options.snapshot_views;
         stage.measure_snapshot = options.measure_snapshot;
         stage.overlap_snapshot_check = options.overlap_snapshot_check;
+        stage.async_checkpoint_gdn = options.async_checkpoint_gdn;
     }
     p.model = stage.open(base, cut, !port);
     if (gpu_experts) {

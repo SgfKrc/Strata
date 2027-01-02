@@ -65,7 +65,7 @@ struct SnapshotStats {
     // --overlap-snapshot-check: main-thread wall from snapshot start through worker launch
     // up to window_verify(), plus join wait; and the join wait alone. Reported whenever the
     // switch is on (head DONE only), independent of --measure-snapshot.
-    uint64_t critical_ns = 0, wait_ns = 0;
+    uint64_t critical_ns = 0, wait_ns = 0, gdn_read_ns = 0;
     core::SessionIdentityBuilder trace{0};
 };
 
@@ -167,6 +167,7 @@ struct Stage {
     decltype(&crc32c) snapshot_crc = crc32c;
     bool reuse_checkpoint = false, snapshot_views = false;
     bool overlap_snapshot_check = false;
+    bool async_checkpoint_gdn = false;
     bool state_tracking = false;
     bool capture_checkpoint = false;
     bool swap_retain_heat = false;

@@ -1,7 +1,8 @@
 // P1: a persistent ConversationKv reused across window extents saves exactly what a fresh local
 // image saves (conversation_kv_save writes every part, so a grown/shrunk buffer leaves no stale bytes).
-// Uses host K/V pools and the CUDA runtime copy path conversation_kv_save takes; no device allocation.
+// Uses host K/V pools and the CUDA runtime copy path conversation_kv_save takes.
 #include "strata/core/conversation_snapshot.hpp"
+#include "../../src/core/conversation_copy.hpp"
 #include "../../src/program/segment_checkpoint_pin.hpp"
 
 #include <cuda_runtime.h>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace strata::core;
@@ -79,6 +81,43 @@ static void check_checkpoint_pin() {
     set_pin_budget(original);
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+static void check_gdn_read() {
+    ModelGeometry geometry;
+    SessionState session;
+    session.gdn_alloc = 1;
+    ConversationStateSizes sizes;
+    ConversationCheckpoint saved, reference;
+    strata::program::parity::CheckpointGdnPin pin;
+    conversation_detail::CheckpointGdnRead read;
+    std::string error;
+    expect(!read.read(error), "read without a prepared snapshot fails");
+    if (!conversation_session_sizes(geometry, session, sizes, error) ||
+        !pin.prepare(saved.gdn, sizes.gdn, error) || cudaMalloc(&session.gdn_state, sizes.gdn) != cudaSuccess) {
+        expect(false, "GDN test allocation");
+        return;
+    }
+    expect(!read.save_remaining(reference, session, geometry, error), "reject missing fixed GDN storage");
+    for (int pattern : {37, 91}) {
+        expect(cudaMemset(session.gdn_state, pattern, sizes.gdn) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess,
+               "fill GDN on the producing device");
+        expect(conversation_checkpoint_save(reference, session, geometry, error) && conversation_checkpoint_join(),
+               "save synchronous GDN reference");
+        expect(read.save_remaining(saved, session, geometry, error) && saved.gdn != reference.gdn,
+               "separate capture leaves the previous host image untouched");
+        bool copied = false;
+        std::thread worker([&] { copied = read.read(error); });
+        worker.join();
+        expect(copied && saved.gdn == reference.gdn, "worker fills the entire pinned GDN image");
+    }
+    session.gdn_defer = session.gdn_state;
+    expect(!read.save_remaining(saved, session, geometry, error) && !read.read(error),
+           "reject deferred writers and invalidate the previous read");
+    session.gdn_defer = nullptr;
+    cudaFree(session.gdn_state);
+}
+#endif
+
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
@@ -88,6 +127,9 @@ int main() {
         return 77;
     }
     check_checkpoint_pin();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    check_gdn_read();
+#endif
     ModelGeometry g;
     QsaState st;
     st.kv_mode = 0;

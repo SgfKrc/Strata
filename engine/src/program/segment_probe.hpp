@@ -10,6 +10,8 @@
 #include <chrono>
 #include <functional>
 
+namespace strata::core::conversation_detail { class CheckpointGdnRead; }
+
 namespace strata::program::parity {
 
 enum class Path { Whole, Native, External };
@@ -78,8 +80,7 @@ class CheckpointGdnPin;
 
 // One deferred snapshot-views hash step, recorded while capture() fills the host snapshot.
 // Field steps reproduce observe() over (layer, name, bytes); KV steps reproduce stream_kv()
-// over one QSA layer's saved K/V/pooled buffers. The data pointers stay read-only until the
-// owning Stage joins the checker.
+// over one QSA layer's saved K/V/pooled buffers.
 struct SnapshotHashOp {
     bool streamed_kv = false;
     int64_t layer = 0;
@@ -142,6 +143,7 @@ struct SnapshotCapture {
     std::vector<core::ConversationKv>* reuse_kv = nullptr;
     SnapshotReadStats* detail = nullptr;
     CheckpointGdnPin* gdn_pin = nullptr;
+    core::conversation_detail::CheckpointGdnRead* gdn_read = nullptr;
     // Non-null: record hash steps here and leave all hashing to the caller's worker.
     std::vector<SnapshotHashOp>* deferred = nullptr;
 

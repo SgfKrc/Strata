@@ -2,6 +2,7 @@
 // native split and external handoff in sequence. --windows checks linear commits.
 #include "segment_probe.hpp"
 #include "segment_checkpoint_pin.hpp"
+#include "../core/conversation_copy.hpp"
 #include "segment_layer_major.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/device.hpp"
@@ -76,7 +77,7 @@ void usage() {
                          "--expert-pcie [--expert-slots N --expert-profile PATH "
                          "[--expert-swaps N [--expert-swap-retain-heat] [--expert-swap-multi]]]] [--eos-ids IDS] "
                          "[--measure-prefill] [--measure-snapshot] [--time-service [--measure-verify-layers]] [--defer-state-checks] [--fast-snapshot-crc] "
-                         "[--reuse-checkpoint [--pin-checkpoint-gdn]] [--snapshot-views] [--overlap-snapshot-check] [--service-fault retry|closed]]] "
+                         "[--reuse-checkpoint [--pin-checkpoint-gdn]] [--snapshot-views] [--overlap-snapshot-check [--async-checkpoint-gdn]] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
 }
 
@@ -111,6 +112,7 @@ void parse_arguments(int argc, char** argv, Options& o, std::string& profile, st
         if (key == "--pin-checkpoint-gdn") { o.service.pin_checkpoint_gdn = true; continue; }
         if (key == "--snapshot-views") { o.service.snapshot_views = true; continue; }
         if (key == "--overlap-snapshot-check") { o.service.overlap_snapshot_check = true; continue; }
+        if (key == "--async-checkpoint-gdn") { o.service.async_checkpoint_gdn = true; continue; }
         if (++i == argc) throw std::invalid_argument("missing option value");
         const char* value = argv[i];
         if (key == "--pack") o.base.pack = value;
@@ -193,6 +195,8 @@ void validate_serve(Options& o, int64_t n, const std::string& profile) {
         throw std::invalid_argument("fragment options require layer-major loopback without fallback");
     if (o.service.overlap_snapshot_check && (!o.serve || !o.service.reuse_checkpoint || !o.service.snapshot_views))
         throw std::invalid_argument("--overlap-snapshot-check requires --serve --reuse-checkpoint --snapshot-views");
+    if (o.service.async_checkpoint_gdn && (!o.service.pin_checkpoint_gdn || !o.service.overlap_snapshot_check))
+        throw std::invalid_argument("--async-checkpoint-gdn requires --pin-checkpoint-gdn --overlap-snapshot-check");
     if (!o.serve && (!o.service.eos.empty() || o.service.defer_checks || o.service.fast_snapshot_crc ||
                      o.service.reuse_checkpoint || o.service.pin_checkpoint_gdn || o.service.snapshot_views || o.service.measure_prefill ||
                      o.service.measure_snapshot || o.service.time_service || o.service.measure_verify_layers ||
@@ -425,6 +429,9 @@ bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, st
     cp.ids.reserve(ids.size());
     for (auto id : ids) cp.ids.push_back(static_cast<int32_t>(id));
     if (!core::conversation_session_sizes(g, ss, z, err)) return false;
+    auto* gdn_read = snapshot ? snapshot->gdn_read : nullptr;
+    if (gdn_read && (!snapshot->gdn_pin || !snapshot->deferred || seg.layer_begin() != 0))
+        return fail(err, "separate GDN read requires a pinned head snapshot with deferred hashing");
     if (snapshot && snapshot->gdn_pin) {
         if (!snapshot->reuse) return fail(err, "checkpoint GDN pin requires persistent storage");
         if (!snapshot->gdn_pin->prepare(cp.gdn, z.gdn, err)) return false;
@@ -434,7 +441,8 @@ bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, st
     auto* reuse_kv = snapshot ? snapshot->reuse_kv : nullptr;
     if (reuse_kv && reuse_kv->size() != (size_t) ss.qsa_alloc) reuse_kv->resize((size_t) ss.qsa_alloc);
     if (detail) detail->prep_ns += lap();
-    const bool saved = core::conversation_checkpoint_save(cp, ss, g, err);
+    const bool saved = gdn_read ? gdn_read->save_remaining(cp, ss, g, err)
+                                : core::conversation_checkpoint_save(cp, ss, g, err);
     if (detail) detail->save_ns += lap();
     if (!core::conversation_checkpoint_join(cp.gdn.data())) return fail(err, "checkpoint copy failed");
     if (detail) detail->join_ns += lap();

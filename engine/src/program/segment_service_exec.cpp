@@ -1,4 +1,5 @@
 #include "segment_service_exec.hpp"
+#include "../core/conversation_copy.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
 
@@ -16,16 +17,11 @@ namespace strata::program::parity {
 
 namespace {
 
-// One --overlap-snapshot-check window: hash the read-only host snapshot (saved checkpoint
-// fields, ple_prev and the persistent K/V buffers) exactly as digest(true) did, and CRC the
-// saved checkpoint, while the main thread runs prepare_swaps() and window.verify(). The worker
-// touches only those read-only buffers plus this local result; it never calls CUDA or writes
-// Stage state. The owner joins before Stage::verify returns or rethrows.
 struct SnapshotOverlap {
     struct Result {
         uint64_t state = 0;
         uint32_t crc = 0;
-        uint64_t hash_ns = 0, crc_ns = 0, crc_bytes = 0, live_kv_bytes = 0;
+        uint64_t gdn_read_ns = 0, hash_ns = 0, crc_ns = 0, crc_bytes = 0, live_kv_bytes = 0;
         bool ok = false;
         std::string err;
         Clock::time_point finished{};
@@ -47,9 +43,18 @@ struct SnapshotOverlap {
         if (worker.joinable()) worker.join();
     }
 
-    void launch(const core::ConversationCheckpoint& saved, decltype(&crc32c) crc_fn) {
-        worker = std::thread([this, &saved, crc_fn] {
+    void launch(const core::ConversationCheckpoint& saved, decltype(&crc32c) crc_fn,
+                const core::conversation_detail::CheckpointGdnRead* gdn_read) {
+        worker = std::thread([this, &saved, crc_fn, gdn_read] {
             try {
+                if (gdn_read) {
+                    const auto reading = Clock::now();
+                    if (!gdn_read->read(result.err)) {
+                        result.finished = Clock::now();
+                        return;
+                    }
+                    result.gdn_read_ns = elapsed_ns(reading);
+                }
                 const auto started = Clock::now();
                 core::SessionIdentityBuilder state(seed);
                 std::string error;
@@ -311,6 +316,7 @@ namespace {
 
 struct GapTraceLog {
     bool enabled = false;
+    bool routes = false;
     std::FILE* out = nullptr;
 };
 
@@ -321,7 +327,9 @@ struct GapTraceLog {
 const GapTraceLog kGapTrace = [] {
     GapTraceLog trace;
     const char* on = std::getenv("STRATA_GAP_TRACE");
-    if (on == nullptr || std::strcmp(on, "1") != 0) return trace;
+    if (on == nullptr) return trace;
+    trace.routes = std::strcmp(on, "routes") == 0;
+    if (!trace.routes && std::strcmp(on, "1") != 0) return trace;
     trace.enabled = true;
     const char* path = std::getenv("STRATA_GAP_TRACE_FILE");
     if (path != nullptr && path[0] != '\0') {
@@ -330,6 +338,24 @@ const GapTraceLog kGapTrace = [] {
     if (trace.out == nullptr) trace.out = stderr;
     return trace;
 }();
+
+void gap_trace_routes(const Stage& stage, int64_t layer, const int32_t* ids, int64_t count) {
+    constexpr char digits[] = "0123456789abcdef";
+    std::string encoded;
+    encoded.reserve(2 * count);
+    for (int64_t index = 0; index < count; ++index) {
+        const auto expert = ids[index];
+        require(expert >= 0 && expert <= UINT8_MAX, "invalid routed expert");
+        encoded.push_back(digits[expert >> 4]);
+        encoded.push_back(digits[expert & 15]);
+    }
+    if (std::fprintf(kGapTrace.out,
+                     "{\"tag\":\"strata-gap\",\"event\":\"routes\",\"epoch\":%llu,\"role\":\"%s\","
+                     "\"pos\":%zu,\"layer\":%lld,\"ids\":\"%s\"}\n",
+                     (unsigned long long) stage.gap_epoch, stage.gap_role, stage.history.size(),
+                     (long long) layer, encoded.c_str()) < 0 || std::fflush(kGapTrace.out))
+        throw std::runtime_error("cannot write gap route trace");
+}
 
 void gap_trace_window(const Stage& stage) {
     if (!kGapTrace.enabled || stage.gap_epoch == 0) return;
@@ -365,15 +391,16 @@ void Stage::verify(const Tokens& ids, std::span<const float> input, std::span<in
         if (overlap_snapshot_check) {
             require(reuse_checkpoint && snapshot_views,
                     "--overlap-snapshot-check requires --serve --reuse-checkpoint --snapshot-views");
+            require(!async_checkpoint_gdn || ids.size() == 1, "asynchronous GDN read requires T=1");
             const auto started = Clock::now();
+            core::conversation_detail::CheckpointGdnRead gdn_read;
             SnapshotOverlap overlap;
             overlap.seed = prefix(history);
             overlap.prefix_ns = elapsed_ns(started);
             const auto reading = Clock::now();
-            // The synchronous capture still performs every D2H copy, validation and saved/KV
-            // fill; only the host hash/CRC steps are recorded for the worker.
             SnapshotCapture target{saved, reuse_checkpoint, nullptr, &snapshot_kv};
             target.deferred = &overlap.ops;
+            if (async_checkpoint_gdn) target.gdn_read = &gdn_read;
             if (measure_snapshot) target.detail = &snapshot.detail;
             if (gdn_pin) target.gdn_pin = &gdn_pin.value();
             Result got(0, 1, 1, false);
@@ -387,7 +414,7 @@ void Stage::verify(const Tokens& ids, std::span<const float> input, std::span<in
                     break;
                 }
             }
-            overlap.launch(saved, snapshot_crc);
+            overlap.launch(saved, snapshot_crc, target.gdn_read);
             // Everything the main thread does after the snapshot starts and before the
             // window runs (prefix seed, capture, worker launch and setup) delays the window.
             const auto pre_verify_ns = elapsed_ns(started);
@@ -400,11 +427,12 @@ void Stage::verify(const Tokens& ids, std::span<const float> input, std::span<in
             overlap.join();
             const auto& result = overlap.result;
             check(result.ok, result.err);
-            const auto read_ns = elapsed_ns(reading, captured) - target.copy_ns - target.hash_ns;
+            const auto read_ns = elapsed_ns(reading, captured) - target.copy_ns - target.hash_ns + result.gdn_read_ns;
             // state_check_ns stays read + copy + hash of this digest, as in the synchronous path.
             ++state_checks;
             state_check_ns += overlap.prefix_ns + read_ns + target.copy_ns + result.hash_ns;
             snapshot.read_ns += read_ns;
+            snapshot.gdn_read_ns += result.gdn_read_ns;
             snapshot.copy_ns += target.copy_ns;
             snapshot.copy_bytes += target.copy_bytes;
             snapshot.view_bytes += target.view_bytes;
@@ -491,6 +519,11 @@ void Stage::init_prompt(const Plan& p, Prefill::ExternalHandoff handoff, Result*
     diag = PrefillDiag{};
     prompt->set_diag(&diag);
     prompt->set_stage(segment.layer_begin(), segment.layer_end(), nullptr);
+    if (kGapTrace.routes && gap_epoch && !p.super) {
+        prompt->on_routes = [this](int64_t layer, const int32_t* ids, int64_t count) {
+            gap_trace_routes(*this, layer, ids, count);
+        };
+    }
     if (handoff) prompt->set_external_handoff(std::move(handoff));
     if (rows) observe_rows(p, *rows);
     auto collect = [this](prefill::LmLayer&& record) { trace.push_back(std::move(record)); };

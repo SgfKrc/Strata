@@ -23,6 +23,8 @@
 #endif
 
 namespace strata::core {
+struct SessionState;
+struct ModelGeometry;
 bool conversation_checkpoint_join(const void* only);
 /// Tests only (#6075): `hook(point)` runs at fixed points of an asynchronous checkpoint save (STRATA_CKPT_ASYNC), so a
 /// test can force two savers on two threads into one order: 1 = the save is about to take the staging buffer, 2 = a
@@ -31,6 +33,18 @@ bool conversation_checkpoint_join(const void* only);
 void conversation_checkpoint_test_hook(void (*hook)(int point));
 }
 namespace strata::core::conversation_detail {
+
+class CheckpointGdnRead {
+    int device_ = -1;
+    const void* source_ = nullptr;
+    void* destination_ = nullptr;
+    size_t bytes_ = 0;
+
+public:
+    bool save_remaining(ConversationCheckpoint& checkpoint, const SessionState& session,
+                        const ModelGeometry& geometry, std::string& error);
+    bool read(std::string& error) const;
+};
 
 /// The private copy streams and ordering events (below) belong to a thread, but a thread can be short-lived: the layer
 /// split's later stages run each prompt chunk on a fresh std::async thread, and a checkpoint part is saved on it.  The

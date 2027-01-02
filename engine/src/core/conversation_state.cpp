@@ -324,7 +324,7 @@ namespace {
 // conversation_checkpoint_save; `staged` (STRATA_CKPT_ASYNC): the GDN bytes land in `c.gdn` on the background thread
 // after this returns (conversation_checkpoint_join waits for them)
 bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const ModelGeometry& g, std::string& error,
-                     bool& staged) {
+                     bool& staged, bool separate_gdn = false) {
     staged = false;
     const auto j0 = std::chrono::steady_clock::now();
     conversation_checkpoint_join(nullptr);   // (the staging buffer is reused)
@@ -336,6 +336,8 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
 #endif
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
+    if (separate_gdn && (ss.gdn_defer || ckpt_async_on() || !z.gdn || c.gdn.size() != z.gdn))
+        return fail(error, "separate GDN read needs fixed storage and no deferred writers");
     if (!prepare_deferred(&ss, nullptr, error)) return false;
     const size_t layers = owned_qsa(ss);
     static const bool atr = std::getenv("STRATA_PARK_TRACE") != nullptr;
@@ -417,7 +419,7 @@ bool checkpoint_save(ConversationCheckpoint& c, const SessionState& ss, const Mo
             staged = true;
         }
     }
-    if (!staged && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
+    if (!separate_gdn && !staged && !copy(c.gdn.data(), ss.gdn_state, c.gdn.size(), error)) return false;
     const auto s0 = std::chrono::steady_clock::now();
     const bool ok = [&] {
         // STRATA_CKPT_GATHER=1: the small vectors through one device gather and one copy (else one copy each)
@@ -477,6 +479,36 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
                                   const ModelGeometry& g, std::string& error) {
     bool staged = false;
     return checkpoint_save(c, ss, g, error, staged);
+}
+
+bool conversation_detail::CheckpointGdnRead::save_remaining(ConversationCheckpoint& checkpoint,
+        const SessionState& session, const ModelGeometry& geometry, std::string& error) {
+    source_ = nullptr;
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+    return fail(error, "separate GDN read requires CUDA");
+#else
+    if (cudaGetDevice(&device_) != cudaSuccess) return fail(error, "missing GDN source device");
+    bool staged = false;
+    if (!checkpoint_save(checkpoint, session, geometry, error, staged, true)) return false;
+    source_ = session.gdn_state;
+    destination_ = checkpoint.gdn.data();
+    bytes_ = checkpoint.gdn.size();
+    return true;
+#endif
+}
+
+bool conversation_detail::CheckpointGdnRead::read(std::string& error) const {
+    if (!source_) return fail(error, "missing GDN read source");
+    if (cudaSetDevice(device_) != cudaSuccess) return fail(error, "cannot select GDN source device");
+    cudaStream_t stream = nullptr;
+    if (private_stream(stream) != cudaSuccess) return fail(error, "cannot acquire GDN copy stream");
+    const auto queued = copy_nonblocking(destination_, source_, bytes_, true);
+    const auto completed = cudaStreamSynchronize(stream);
+    if (queued != cudaSuccess || completed != cudaSuccess) {
+        error = std::string("checkpoint GDN read: ") + cudaGetErrorString(queued != cudaSuccess ? queued : completed);
+        return false;
+    }
+    return true;
 }
 
 bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionState& ss,

@@ -274,6 +274,11 @@ int main(int argc, char** argv) {
     expect_rejected(probe, assets + " --serve --loopback 0 --reuse-checkpoint --overlap-snapshot-check",
                     "--overlap-snapshot-check requires --serve --reuse-checkpoint --snapshot-views", errpath,
                     "overlap snapshot check without --snapshot-views");
+    for (const char* extra : {"", " --serve --loopback 0 --reuse-checkpoint --pin-checkpoint-gdn --snapshot-views",
+                              " --serve --loopback 0 --reuse-checkpoint --snapshot-views --overlap-snapshot-check"})
+        expect_rejected(probe, assets + extra + " --async-checkpoint-gdn",
+                        "--async-checkpoint-gdn requires --pin-checkpoint-gdn --overlap-snapshot-check", errpath,
+                        "asynchronous GDN read without both pin and overlap");
 
     if (!write_profile(profile)) {
         ++failures;
@@ -312,6 +317,7 @@ int main(int argc, char** argv) {
         }
     }
     for (const char* extra : {"--measure-verify-layers --time-service",
+                              "--reuse-checkpoint --pin-checkpoint-gdn --snapshot-views --overlap-snapshot-check --async-checkpoint-gdn",
                               "--reuse-checkpoint --snapshot-views --overlap-snapshot-check",
                               "--reuse-checkpoint --snapshot-views --overlap-snapshot-check --measure-snapshot"}) {
         const std::string args = assets + " --serve --loopback 0 " + extra;
@@ -338,16 +344,18 @@ int main(int argc, char** argv) {
     // reaching the listener and exiting through the ordinary model-open error covers it.
     const std::string tracepath = "segment_swap_option_" + suffix + "_trace.jsonl";
     std::filesystem::remove(tracepath, ec);
-    if (!set_env("STRATA_GAP_TRACE", "1") || !set_env("STRATA_GAP_TRACE_FILE", tracepath.c_str())) {
-        ++failures;
-        std::printf("FAIL: cannot set the gap-trace environment\n");
-    } else {
-        const PositiveRun traced = run_positive(probe, assets + " --serve --loopback 0", errpath);
-        if (traced.code != 1 || traced.out.find("PORT ") == std::string::npos ||
-            !std::filesystem::exists(tracepath)) {
+    for (const auto* mode : {"1", "routes"}) {
+        if (!set_env("STRATA_GAP_TRACE", mode) || !set_env("STRATA_GAP_TRACE_FILE", tracepath.c_str())) {
             ++failures;
-            std::printf("FAIL: gap-trace startup exit %d, listener/example trace missing\nstdout: %s\nstderr: %s\n",
-                        traced.code, traced.out.c_str(), traced.err.c_str());
+            std::printf("FAIL: cannot set the gap-trace environment\n");
+        } else {
+            const PositiveRun traced = run_positive(probe, assets + " --serve --loopback 0", errpath);
+            if (traced.code != 1 || traced.out.find("PORT ") == std::string::npos ||
+                !std::filesystem::exists(tracepath)) {
+                ++failures;
+                std::printf("FAIL: gap-trace %s startup exit %d, listener/example trace missing\nstdout: %s\nstderr: %s\n",
+                            mode, traced.code, traced.out.c_str(), traced.err.c_str());
+            }
         }
         (void) set_env("STRATA_GAP_TRACE", nullptr);
         (void) set_env("STRATA_GAP_TRACE_FILE", nullptr);
