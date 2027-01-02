@@ -16,6 +16,11 @@ namespace strata::core { struct ConversationCheckpoint; class ExpertCache; }
 
 namespace strata::program {
 
+// Committed-window interval of the same-layer expert swap rounds. F11's SwapTrial and the
+// fixed-GPU service share this cadence: after commits > 0 and commits % interval == 0, before
+// the next window's verify, one queue_swaps/resolve_swaps round runs while the window is idle.
+inline constexpr int kSwapInterval = 4;
+
 class SegmentWindow {
 public:
     SegmentWindow();
@@ -47,10 +52,18 @@ public:
     bool queue_swaps(int limit, std::string& err);
     std::span<const Swap> queued() const { return pending_; }
     bool resolve_swaps(bool publish, std::string& err, uint64_t* wait_ns = nullptr);
+    // Zero the adaptive heat counters only. The cache slots and their residency stay in place:
+    // the ExpertCache is a process-lifetime resource, and request boundaries may isolate its
+    // heat memory, not refill the slots back to the initial ranking.
+    void clear_heat();
     bool check_residency(std::span<const int32_t> expected, std::string& err) const;
     bool chain(SegmentWindow& tail, std::string& err);
     // After restoring the session, including its indexer, outside a pending window.
     bool resume(int64_t pos, std::string& err);
+    // Service request-boundary restart. Unlike resume(), this is the one explicit path that also
+    // repositions an adaptive (swap-enabled) window; it requires an idle window with no queued
+    // swap. Non-service callers keep using resume(), whose adaptive guard is unchanged.
+    bool restart(int64_t pos, std::string& err);
     bool cancel(const core::ConversationCheckpoint& prefix, std::string& err);
     bool idle() const { return cursor_.idle(); }
     int64_t position() const { return cursor_.position(); }
@@ -73,6 +86,9 @@ private:
     std::unique_ptr<DmaSource> dma_;
     core::ExpertCache* adaptive_ = nullptr;
     std::vector<Swap> pending_;
+    // dispatch_.usage at the start of the pending verify window, restored by cancel(); the
+    // adaptive heat table belongs to the committed prefix, not to a rolled-back window.
+    std::vector<float> prewindow_usage_;
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     std::unique_ptr<cuda_provider::DeviceProviders> providers_;
 #endif

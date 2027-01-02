@@ -72,7 +72,8 @@ void usage() {
                          "--super N [--tail-super N] [--frame-bytes N] [--fragment-fault duplicate|missing|cancel|retry "
                          "| --recover clean|reconnect|cancel-first|cancel] | "
                          "--serve [--super N [--tail-super N] [--frame-bytes N] | "
-                         "--expert-pcie [--expert-slots N --expert-profile PATH]] [--eos-ids IDS] "
+                         "--expert-pcie [--expert-slots N --expert-profile PATH "
+                         "[--expert-swaps N [--expert-swap-retain-heat]]]] [--eos-ids IDS] "
                          "[--measure-prefill] [--measure-snapshot] [--time-service] [--defer-state-checks] [--fast-snapshot-crc] "
                          "[--reuse-checkpoint] [--snapshot-views] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
@@ -97,6 +98,7 @@ void parse_arguments(int argc, char** argv, Options& o, std::string& profile, st
         if (key == "--repeat-experts") { o.host.repeat_experts = true; continue; }
         if (key == "--pin-experts") { o.host.pin_experts = true; continue; }
         if (key == "--serve") { o.serve = true; continue; }
+        if (key == "--expert-swap-retain-heat") { o.service.swap_retain_heat = true; continue; }
         if (key == "--measure-prefill") { o.service.measure_prefill = true; continue; }
         if (key == "--measure-snapshot") { o.service.measure_snapshot = true; continue; }
         if (key == "--time-service") { o.service.time_service = true; continue; }
@@ -175,7 +177,7 @@ void validate_check(Options& o) {
     }
 }
 
-void validate_serve(Options& o, int64_t n) {
+void validate_serve(Options& o, int64_t n, const std::string& profile) {
     const bool network = o.port >= 0 && o.layer.head_cap;
     const bool layer_session = network && !o.scenario.empty();
     if (layer_session && (!o.fragments.fault.empty() || (o.scenario != "clean" && o.scenario != "reconnect" &&
@@ -196,6 +198,12 @@ void validate_serve(Options& o, int64_t n) {
         throw std::invalid_argument("GPU expert service requires ordinary chunks without window diagnostics");
     if (o.host.pcie && !gpu_service && (!o.windows || !o.slots || o.host.loan || o.host.parity))
         throw std::invalid_argument("expert PCIe needs ordinary --serve or cached --windows without loan or parity");
+    if (o.service.swap_retain_heat && (!o.serve || !o.host.swaps))
+        throw std::invalid_argument("--expert-swap-retain-heat requires --serve with --expert-swaps");
+    if (o.serve && o.host.swaps &&
+        (!o.host.pcie || !o.slots || profile.empty() || o.host.loan || o.host.budget || o.host.swaps > o.slots))
+        throw std::invalid_argument("service swaps require --expert-pcie with --expert-slots, --expert-profile and "
+                                    "a limit within the slots, without RAM or loan");
 }
 
 void validate_windows(Options& o, int64_t n) {
@@ -203,7 +211,7 @@ void validate_windows(Options& o, int64_t n) {
         throw std::invalid_argument("--windows needs a split and the default chunk, without --dump or --check");
     if ((o.host.budget || o.host.loan) && (!o.windows || !o.slots))
         throw std::invalid_argument("expert RAM and loans require cached --windows");
-    if (o.host.swaps && (!o.windows || o.host.swaps > o.slots || o.host.loan || o.host.budget))
+    if (o.host.swaps && !o.serve && (!o.windows || o.host.swaps > o.slots || o.host.loan || o.host.budget))
         throw std::invalid_argument("swaps require cached --windows, a per-segment limit <= slots, no RAM or loan");
     if (o.host.parity && (!o.windows || !o.slots || o.host.loan || o.host.budget || o.host.swaps ||
                           (n < 0 ? o.ids.size() != 1 : n != 1)))
@@ -220,8 +228,8 @@ void validate_windows(Options& o, int64_t n) {
 }
 
 void validate_calibrated(Options& o, const std::string& calibrated) {
-    if (!calibrated.empty() && (!o.host.pcie || !o.host.swaps || o.host.time_experts))
-        throw std::invalid_argument("--calibrated-profile requires strict --expert-pcie with --expert-swaps");
+    if (!calibrated.empty() && (o.serve || !o.host.pcie || !o.host.swaps || o.host.time_experts))
+        throw std::invalid_argument("--calibrated-profile requires strict --windows --expert-pcie with --expert-swaps");
 }
 
 void validate_common(Options& o) {
@@ -277,6 +285,7 @@ void finalize_options(Options& o, int64_t n) {
     if (o.serve) {
         if (o.chunk < 1) throw std::invalid_argument("empty service chunk");
         if (o.service.eos.empty()) o.service.eos = {248044, 248046};
+        o.service.expert_swaps = o.host.swaps;
         return;
     }
     if (o.ids.empty()) o.ids = {785, 2701, 9030, 525, 504};
@@ -304,7 +313,7 @@ Options parse(int argc, char** argv) {
     int64_t n = -1;
     parse_arguments(argc, argv, o, profile, calibrated, n);
     validate_check(o);
-    validate_serve(o, n);
+    validate_serve(o, n, profile);
     validate_windows(o, n);
     validate_calibrated(o, calibrated);
     validate_common(o);

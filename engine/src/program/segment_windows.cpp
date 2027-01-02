@@ -126,7 +126,7 @@ struct SlotLoan {
 };
 
 struct SwapTrial {
-    static constexpr int interval = 4;
+    static constexpr int interval = kSwapInterval;
     using Batch = std::vector<std::array<int32_t, 4>>;
     std::vector<Batch> rounds;
     int64_t fills = 0;

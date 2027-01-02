@@ -598,8 +598,8 @@ void GpuExperts::report(const Plan& plan, const LayerSegment& segment, bool firs
                 (unsigned long long) v.decode_dma_bytes, (unsigned long long) v.decode_file_bytes);
     if (first) {
         std::printf(",\"initial_experts\":[");
-        for (size_t slot = 0; slot < experts.selected.size(); ++slot) {
-            const auto [layer, expert] = experts.selected[slot];
+        for (size_t slot = 0; slot < initial_selected.size(); ++slot) {
+            const auto [layer, expert] = initial_selected[slot];
             std::printf("%s[%d,%d]", slot ? "," : "", layer, expert);
         }
         std::printf("]");
@@ -607,7 +607,15 @@ void GpuExperts::report(const Plan& plan, const LayerSegment& segment, bool firs
     std::printf(",\"decode_uploads\":[");
     for (size_t index = 0; index < v.decode_uploads.size(); ++index)
         std::printf("%s%lld", index ? "," : "", (long long) v.decode_uploads[index]);
-    std::printf("]}");
+    std::printf("]");
+    if (v.swap_limit > 0) {
+        std::printf(",\"swap_limit\":%d,\"swap_rounds\":%u,\"swap_fills\":%lld,\"swap_bytes\":%llu,"
+                    "\"swap_file_bytes\":%llu,\"swap_issue_ns\":%llu,\"swap_wait_ns\":%llu",
+                    v.swap_limit, v.swap_rounds, (long long) v.swap_fills, (unsigned long long) v.swap_bytes,
+                    (unsigned long long) v.swap_file_bytes, (unsigned long long) v.swap_issue_ns,
+                    (unsigned long long) v.swap_wait_ns);
+    }
+    std::printf("}");
 }
 
 Session session_id(const std::string& hex) {
@@ -720,6 +728,7 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
     bind_layer_hooks(stage, !layer && options.measure_prefill ? &ordinary : layer);
     stage.measure_prefill = options.measure_prefill;
     stage.time_service = options.time_service;
+    stage.swap_retain_heat = options.swap_retain_heat;
     stage.state_tracking = serving || !scenario.empty();
     stage.capture_checkpoint = !scenario.empty() || (serving && !port);
     if (!port) {
@@ -731,7 +740,8 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
     p.model = stage.open(base, cut, !port);
     if (gpu_experts) {
         auto& gpu = stage.gpu.emplace();
-        if (!gpu.open(p, stage.segment, *gpu_experts, stage.err)) throw std::runtime_error(stage.err);
+        if (!gpu.open(p, stage.segment, *gpu_experts, options.expert_swaps, stage.err))
+            throw std::runtime_error(stage.err);
     }
     if (serving) serve(stage, p, ch, session, options, fault, !port);
     else if (port) coordinator(stage, p, ch, session, prompt, rows, ref, scenario);

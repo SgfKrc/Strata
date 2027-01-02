@@ -24,6 +24,11 @@ struct Options {
     bool measure_prefill = false;
     bool measure_snapshot = false;
     bool time_service = false;
+    // Fixed-GPU service swap-in (explicit opt-in): per-round same-layer swap limit; 0 keeps the
+    // static service byte-for-byte. The cache slots are a process-lifetime resource; only the
+    // heat table (dispatch_.usage) is per request unless swap_retain_heat is set.
+    int expert_swaps = 0;
+    bool swap_retain_heat = false;
 };
 
 template<class T> T number(std::string_view text) {

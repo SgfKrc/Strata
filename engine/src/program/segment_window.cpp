@@ -253,9 +253,15 @@ bool SegmentWindow::enable_swaps(core::ExpertCache& cache, std::string& err) {
         return false;
     }
     adaptive_ = &cache;
+    // Only the heat table is window/service request state. The cache slots belong to the caller
+    // and keep their contents (and replacements) across requests; clear_heat() never refills them.
     dispatch_.usage.assign(residency_.size(), 0.0f);
     pending_.reserve(seg_->layer_end() - seg_->layer_begin());
     return true;
+}
+
+void SegmentWindow::clear_heat() {
+    if (!dispatch_.usage.empty()) std::fill(dispatch_.usage.begin(), dispatch_.usage.end(), 0.0f);
 }
 
 bool SegmentWindow::queue_swaps(int limit, std::string& err) {
@@ -374,14 +380,33 @@ bool SegmentWindow::resume(int64_t pos, std::string& err) {
     return true;
 }
 
+bool SegmentWindow::restart(int64_t pos, std::string& err) {
+    if (!seg_ || !cursor_.idle() || !pending_.empty() || !prewindow_usage_.empty() || pos < 0 ||
+        pos >= seg_->session().max_cells) {
+        err = "window: cannot restart at this position";
+        return false;
+    }
+    cursor_ = WindowCursor(pos);
+    return true;
+}
+
 bool SegmentWindow::cancel(const core::ConversationCheckpoint& prefix, std::string& err) {
-    if (!seg_ || adaptive_ || next_ || native_input_ || !cursor_.pending() || position() != (int64_t) prefix.ids.size()) {
+    if (!seg_ || next_ || native_input_ || !cursor_.pending() || !pending_.empty() ||
+        (adaptive_ && prewindow_usage_.size() != dispatch_.usage.size()) ||
+        position() != (int64_t) prefix.ids.size()) {
         err = "window: cancellation needs a pending standalone window and its base checkpoint";
         return false;
     }
-    return cursor_.cancel([&] {
+    if (!cursor_.cancel([&] {
         return core::conversation_checkpoint_restore(prefix, seg_->session(), seg_->geometry(), err);
-    }, err);
+    }, err)) return false;
+    if (adaptive_) {
+        // A cancelled verify window did not commit its routes: leave the heat table exactly as
+        // the committed prefix left it, so both peers plan the next swap round from the same heat.
+        dispatch_.usage = std::move(prewindow_usage_);
+        prewindow_usage_.clear();
+    }
+    return true;
 }
 
 bool SegmentWindow::verify(int64_t pos, std::span<const int32_t> tokens, std::span<const float> input,
@@ -395,6 +420,7 @@ bool SegmentWindow::verify(int64_t pos, std::span<const int32_t> tokens, std::sp
         return false;
     }
     return cursor_.verify(pos, tokens.size(), seg_->handoff().rows(), seg_->session().max_cells, [&] {
+        if (adaptive_) prewindow_usage_ = dispatch_.usage;
         if (!input.empty()) std::memmove(seg_->handoff().host(), input.data(), input.size_bytes());
         if (!ver_.run((int) tokens.size(), tokens.data(), pos, serve, &dispatch_, predictions.data(), err)) return false;
         if (ver_.nonfinite_row() >= 0) { err = "window: non-finite logits"; return false; }
@@ -420,6 +446,8 @@ bool SegmentWindow::copy_logits(int row, std::span<float> dst) const {
 }
 
 bool SegmentWindow::commit(int64_t pos, int keep, std::string& err) {
-    return cursor_.commit(pos, keep, [&] { return ver_.commit(keep, err) && ver_.wait_commit(err); }, err);
+    const bool ok = cursor_.commit(pos, keep, [&] { return ver_.commit(keep, err) && ver_.wait_commit(err); }, err);
+    if (ok && adaptive_) prewindow_usage_.clear();
+    return ok;
 }
 }  // namespace strata::program

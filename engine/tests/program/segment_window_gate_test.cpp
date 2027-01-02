@@ -8,6 +8,8 @@
 using strata::core::ExpertCache;
 using strata::program::SegmentWindow;
 
+static_assert(strata::program::kSwapInterval == 4, "F11 and the fixed-GPU service share the swap cadence");
+
 static int failures = 0;
 static void expect(bool ok, const char* what) {
     if (!ok) {
@@ -49,6 +51,10 @@ int main() {
     expect(!window.verify(0, {}, {}, {}, err) &&
            failed_with(err, "window: invalid input", "verify rejects an unbound window"),
            "verify rejects an unbound window");
+    expect(!window.restart(0, err) &&
+           failed_with(err, "window: cannot restart", "restart rejects an unbound window"),
+           "restart rejects an unbound window");
+    window.clear_heat();  // unbound/static windows have no heat table: a no-op
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

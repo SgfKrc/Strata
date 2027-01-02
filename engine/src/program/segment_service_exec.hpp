@@ -81,18 +81,32 @@ struct GpuExpertView {
     int64_t gpu = 0, cpu = 0, cache_hits = 0;
     uint64_t bounce_bytes = 0, gather_ns = 0, decode_dma_bytes = 0, decode_file_bytes = 0;
     std::vector<int64_t> decode_uploads;
+    // Per-request swap increments, printed only when swap_limit > 0 so the swap-off JSON is unchanged.
+    int swap_limit = 0;
+    unsigned swap_rounds = 0;
+    int64_t swap_fills = 0;
+    uint64_t swap_bytes = 0, swap_file_bytes = 0, swap_issue_ns = 0, swap_wait_ns = 0;
 };
 
 struct GpuExperts {
     StaticExperts experts;
+    Ranking initial_selected;   // placement at open; initial_experts must not follow swaps
     CacheStats stats;
     SegmentWindow::DmaStats previous;
     int64_t windows = 0, entries = 0, hits = 0;
     uint64_t before_prompt = 0, before_decode = 0;
+    int swap_limit = 0;
+    unsigned swap_commits = 0;  // last per-request committed-window count that ran a swap round
+    unsigned swap_rounds = 0;
+    int64_t swap_fills = 0;
+    uint64_t swap_bytes = 0, swap_file_bytes = 0, swap_issue_ns = 0, swap_wait_ns = 0;
     GpuExpertView view;
 
     const core::ExpertCache* cache() const { return stats.slots ? &experts.cache : nullptr; }
-    bool open(Plan& plan, LayerSegment& segment, const Ranking& ranking, std::string& err);
+    bool open(Plan& plan, LayerSegment& segment, const Ranking& ranking, int swaps, std::string& err);
+    // One queue_swaps(swap_limit) + resolve_swaps(true) round at the committed-window cadence.
+    // Updates the host mirror (residency/selected), fills, swap bytes and timings.
+    bool swap_round(SegmentWindow& window, LayerSegment& segment, std::string& err);
     std::string verify(const Plan& plan, LayerSegment& segment, const SegmentWindow& window, unsigned executed);
     // Read-only JSON formatting lives in the probe translation unit (segment_loopback.cpp).
     void report(const Plan& plan, const LayerSegment& segment, bool first) const;
@@ -137,11 +151,15 @@ struct Stage {
     bool reuse_checkpoint = false, snapshot_views = false;
     bool state_tracking = false;
     bool capture_checkpoint = false;
+    bool swap_retain_heat = false;
     std::optional<size_t> stop_pos;
     bool initialized = false;
     StageHooks hooks;
 
     void reset();
+    // Runs one swap round before a verify window when commits > 0 and commits % kSwapInterval == 0.
+    // Idempotent at a committed-window count; both peers call it for the same window.
+    void prepare_swaps();
     uint64_t digest(bool before_window = false);
     void verify(const Tokens& ids, std::span<const float> input, std::span<int32_t> predictions);
     void cancel();
