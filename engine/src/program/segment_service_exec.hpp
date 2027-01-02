@@ -6,6 +6,7 @@
 #include "segment_crc.hpp"
 #include "segment_service.hpp"
 #include "segment_tcp.hpp"
+#include "segment_checkpoint_pin.hpp"
 #include "strata/artifact/gguf_split.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/prefill/prefill_diag.hpp"
@@ -148,6 +149,7 @@ struct Stage {
     uint64_t interrupted_pos = 0, interrupted_rows = 0;
     core::SessionIdentityBuilder head_state{0};
     core::ConversationCheckpoint saved;
+    std::optional<CheckpointGdnPin> gdn_pin;
     // Persistent window-snapshot K/V, one per QSA layer (Stage-owned; released on reset/open).
     std::vector<core::ConversationKv> snapshot_kv;
     uint64_t base_state = 0;

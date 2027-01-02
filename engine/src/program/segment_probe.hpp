@@ -74,6 +74,8 @@ struct SnapshotReadStats {
     uint64_t checkpoint_bytes = 0, kv_read_bytes = 0, kv_live_bytes = 0, pooled_bytes = 0;
 };
 
+class CheckpointGdnPin;
+
 struct SnapshotCapture {
     core::ConversationCheckpoint& saved;
     bool reuse;
@@ -83,6 +85,7 @@ struct SnapshotCapture {
     // capture()'s local ConversationKv (F02/F03 and state-check paths).
     std::vector<core::ConversationKv>* reuse_kv = nullptr;
     SnapshotReadStats* detail = nullptr;
+    CheckpointGdnPin* gdn_pin = nullptr;
 
     // Explicit (the timing counters must not be filled from a positional initializer).
     SnapshotCapture(core::ConversationCheckpoint& saved_, bool reuse_, core::SessionIdentityBuilder* direct_,

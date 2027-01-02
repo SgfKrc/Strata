@@ -236,6 +236,10 @@ int main(int argc, char** argv) {
     expect_rejected(probe,
                     assets + " --serve --loopback 0 --expert-pcie --expert-slots 128 --expert-profile x --expert-swaps 4 --calibrated-profile y",
                     "--calibrated-profile requires", errpath, "calibrated profile in --serve");
+    expect_rejected(probe, assets + " --pin-checkpoint-gdn", "service options require --serve", errpath,
+                    "checkpoint pin without service");
+    expect_rejected(probe, assets + " --serve --loopback 0 --pin-checkpoint-gdn",
+                    "--pin-checkpoint-gdn requires --reuse-checkpoint", errpath, "checkpoint pin without reuse");
     expect_rejected(probe, assets + " --measure-verify-layers", "service options require --serve", errpath,
                     "verify layer measurement without --serve");
     expect_rejected(probe, "--pack x --native-dense-gguf x --ple-gguf x --cut 20 --windows --measure-verify-layers",
@@ -256,7 +260,7 @@ int main(int argc, char** argv) {
             profile.string() + " --expert-swaps 4";
         for (const char* extra : {"", " --expert-swap-retain-heat", " --expert-swap-multi",
                                   " --expert-swap-retain-heat --expert-swap-multi",
-                                  " --measure-verify-layers --time-service"}) {
+                                  " --measure-verify-layers --time-service", " --reuse-checkpoint --pin-checkpoint-gdn"}) {
             const std::string args = positive + extra;
             const PositiveRun got = run_positive(probe, args, errpath);
             if (got.code != 1) {

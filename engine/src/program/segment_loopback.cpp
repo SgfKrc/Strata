@@ -120,6 +120,8 @@ void print_done(const Stage& stage, const Plan& plan, const Channel& channel, un
                      stage.snapshot_crc == crc32c ? "scalar" : "sse42", stage.snapshot.reuses,
                      (unsigned long long) stage.snapshot.copy_bytes, (unsigned long long) stage.snapshot.view_bytes);
     if (!finish && stage.measure_snapshot) print_snapshot_read(stage.snapshot.detail);
+    if (!finish && stage.gdn_pin)
+        std::printf(",\"snapshot_pinned_bytes\":%llu", (unsigned long long) stage.gdn_pin->bytes());
     std::puts("}");
     require(std::fflush(stdout) == 0, "service output failed");
 }
@@ -765,6 +767,7 @@ void loopback(const SegmentOptions& base, int64_t cut, const History& prompt, in
     if (!port) {
         stage.snapshot_crc = service::snapshot_crc(options.fast_snapshot_crc);
         stage.reuse_checkpoint = options.reuse_checkpoint;
+        if (options.pin_checkpoint_gdn) stage.gdn_pin.emplace();
         stage.snapshot_views = options.snapshot_views;
         stage.measure_snapshot = options.measure_snapshot;
     }

@@ -157,6 +157,7 @@ void Stage::reset() {
         gpu->view.prompt_masks.clear();
     }
     history.clear();
+    if (gdn_pin) check(gdn_pin->release(err), err);
     saved = {};
     snapshot_kv = {};
     base_state = saved_crc = 0;
@@ -190,6 +191,7 @@ uint64_t Stage::digest(bool before_window) {
     SnapshotCapture target{saved, reuse_checkpoint, before_window && snapshot_views ? &state : nullptr,
                            &snapshot_kv};
     if (before_window && measure_snapshot) target.detail = &snapshot.detail;
+    if (before_window && gdn_pin) target.gdn_pin = &gdn_pin.value();
     const auto reading = Clock::now();
     Result got(0, 1, 1, false);
     check(capture(segment, history, got, err, before_window ? &target : nullptr), err);

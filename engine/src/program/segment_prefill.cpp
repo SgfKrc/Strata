@@ -1,6 +1,7 @@
 // K-Strata P1.2. Default: dump one ordinary prefill. --check: compare whole,
 // native split and external handoff in sequence. --windows checks linear commits.
 #include "segment_probe.hpp"
+#include "segment_checkpoint_pin.hpp"
 #include "segment_layer_major.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/device.hpp"
@@ -75,7 +76,7 @@ void usage() {
                          "--expert-pcie [--expert-slots N --expert-profile PATH "
                          "[--expert-swaps N [--expert-swap-retain-heat] [--expert-swap-multi]]]] [--eos-ids IDS] "
                          "[--measure-prefill] [--measure-snapshot] [--time-service [--measure-verify-layers]] [--defer-state-checks] [--fast-snapshot-crc] "
-                         "[--reuse-checkpoint] [--snapshot-views] [--service-fault retry|closed]]] "
+                         "[--reuse-checkpoint [--pin-checkpoint-gdn]] [--snapshot-views] [--service-fault retry|closed]]] "
                          "(PORT 0 listens as head)\n");
 }
 
@@ -107,6 +108,7 @@ void parse_arguments(int argc, char** argv, Options& o, std::string& profile, st
         if (key == "--defer-state-checks") { o.service.defer_checks = true; continue; }
         if (key == "--fast-snapshot-crc") { o.service.fast_snapshot_crc = true; continue; }
         if (key == "--reuse-checkpoint") { o.service.reuse_checkpoint = true; continue; }
+        if (key == "--pin-checkpoint-gdn") { o.service.pin_checkpoint_gdn = true; continue; }
         if (key == "--snapshot-views") { o.service.snapshot_views = true; continue; }
         if (++i == argc) throw std::invalid_argument("missing option value");
         const char* value = argv[i];
@@ -189,10 +191,12 @@ void validate_serve(Options& o, int64_t n, const std::string& profile) {
         (network && (o.layer.fallback || o.layer.fault != strata::prefill::PinFault::None)))
         throw std::invalid_argument("fragment options require layer-major loopback without fallback");
     if (!o.serve && (!o.service.eos.empty() || o.service.defer_checks || o.service.fast_snapshot_crc ||
-                     o.service.reuse_checkpoint || o.service.snapshot_views || o.service.measure_prefill ||
+                     o.service.reuse_checkpoint || o.service.pin_checkpoint_gdn || o.service.snapshot_views || o.service.measure_prefill ||
                      o.service.measure_snapshot || o.service.time_service || o.service.measure_verify_layers ||
                      o.service_fault != parity::ServiceFault::None))
         throw std::invalid_argument("service options require --serve");
+    if (o.service.pin_checkpoint_gdn && !o.service.reuse_checkpoint)
+        throw std::invalid_argument("--pin-checkpoint-gdn requires --reuse-checkpoint");
     if (o.service.measure_verify_layers && !o.service.time_service)
         throw std::invalid_argument("--measure-verify-layers requires --time-service");
     if (o.serve && (o.port < 0 || n >= 0 || !o.ids.empty() || !o.scenario.empty()))
@@ -418,6 +422,10 @@ bool capture(LayerSegment& seg, const std::vector<int64_t>& ids, Result& out, st
     cp.ids.reserve(ids.size());
     for (auto id : ids) cp.ids.push_back(static_cast<int32_t>(id));
     if (!core::conversation_session_sizes(g, ss, z, err)) return false;
+    if (snapshot && snapshot->gdn_pin) {
+        if (!snapshot->reuse) return fail(err, "checkpoint GDN pin requires persistent storage");
+        if (!snapshot->gdn_pin->prepare(cp.gdn, z.gdn, err)) return false;
+    }
     // Stage-owned persistent K/V (windowed snapshots): one entry per QSA layer, indexed by the
     // capture loop's qi.  F02/F03 and state checks pass no snapshot and keep the local buffer.
     auto* reuse_kv = snapshot ? snapshot->reuse_kv : nullptr;

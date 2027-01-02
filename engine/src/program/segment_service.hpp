@@ -17,6 +17,7 @@ struct Options {
     bool defer_checks = false;
     bool fast_snapshot_crc = false;
     bool reuse_checkpoint = false;
+    bool pin_checkpoint_gdn = false;
     bool snapshot_views = false;
     // Observation-only sampling: it validates nothing and only collects layer_flow/prefill_bytes
     // from the passive observer. Layer-flow verification belongs to --super / explicit checks.

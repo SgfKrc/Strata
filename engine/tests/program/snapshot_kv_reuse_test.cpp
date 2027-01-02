@@ -2,6 +2,7 @@
 // image saves (conversation_kv_save writes every part, so a grown/shrunk buffer leaves no stale bytes).
 // Uses host K/V pools and the CUDA runtime copy path conversation_kv_save takes; no device allocation.
 #include "strata/core/conversation_snapshot.hpp"
+#include "../../src/program/segment_checkpoint_pin.hpp"
 
 #include <cuda_runtime.h>
 
@@ -28,12 +29,37 @@ static bool same_image(const ConversationKv& a, const ConversationKv& b) {
 }
 
 
+static void check_checkpoint_pin() {
+    constexpr size_t bytes = 1u << 20;
+    auto& budget = pin_detail::st();
+    const auto original = budget.sim_budget;
+    budget.sim_budget = bytes;
+    std::vector<uint8_t> storage, other;
+    std::string err;
+    {
+        strata::program::parity::CheckpointGdnPin pin;
+        expect(!pin.prepare(storage, 0, err), "reject empty GDN");
+        expect(!pin.prepare(storage, 2 * bytes, err) && !pin.bytes(), "registration failure stays unpinned");
+        expect(pin.prepare(storage, bytes, err) && pin.bytes() == bytes, "register one checkpoint");
+        const auto* address = storage.data();
+        expect(pin.prepare(storage, bytes, err) && budget.sim_used == bytes, "reuse without re-registering");
+        expect(!pin.prepare(storage, 3 * bytes, err) && storage.data() == address && storage.size() == bytes,
+               "reject a resize before touching pinned storage");
+        expect(!pin.prepare(other, bytes, err) && other.empty(), "reject changed checkpoint storage");
+        expect(pin.release(err) && !pin.bytes() && !budget.sim_used, "release before request reset");
+        expect(pin.prepare(storage, bytes, err), "re-register next epoch");
+    }
+    expect(!budget.sim_used, "release on scope exit without reset");
+    budget.sim_budget = original;
+}
+
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
         std::printf("SKIP: no CUDA device\n");
         return 77;
     }
+    check_checkpoint_pin();
     ModelGeometry g;
     QsaState st;
     st.kv_mode = 0;
