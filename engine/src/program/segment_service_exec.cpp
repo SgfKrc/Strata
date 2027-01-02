@@ -38,6 +38,9 @@ bool GpuExperts::open(Plan& plan, LayerSegment& segment, const Ranking& ranking,
 }
 
 bool GpuExperts::swap_round(SegmentWindow& window, LayerSegment& segment, std::string& err) {
+    // Probe contract: every false return is fatal. The queue/resolve pair, the host mirror and
+    // the heat table may be partially updated, so callers must not reuse or retry this window.
+    // The only cleanup here is rolling back a malformed queued batch before reporting it.
     if (!(swap_limit > 0) || !cache()) {
         err = "service swap: no static slot cache";
         return false;

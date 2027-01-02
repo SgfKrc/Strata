@@ -54,7 +54,11 @@ int main() {
     expect(!window.restart(0, err) &&
            failed_with(err, "window: cannot restart", "restart rejects an unbound window"),
            "restart rejects an unbound window");
-    window.clear_heat();  // unbound/static windows have no heat table: a no-op
+    // An unbound window is idle and has no pending verify heat snapshot: clear_heat is a no-op.
+    // (A non-idle/pending window requires a bound GPU segment, so only this path is unit-tested.)
+    window.clear_heat();
+    window.clear_heat();
+    expect(window.idle() && window.position() == 0, "clear_heat leaves an idle unbound window unchanged");
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

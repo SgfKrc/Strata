@@ -105,7 +105,9 @@ struct GpuExperts {
     const core::ExpertCache* cache() const { return stats.slots ? &experts.cache : nullptr; }
     bool open(Plan& plan, LayerSegment& segment, const Ranking& ranking, int swaps, std::string& err);
     // One queue_swaps(swap_limit) + resolve_swaps(true) round at the committed-window cadence.
-    // Updates the host mirror (residency/selected), fills, swap bytes and timings.
+    // Updates the host mirror (residency/selected), fills, swap bytes and timings. Any false
+    // return is fatal for the window and the probe: the cache/heat state may be partially
+    // updated, and there is no recovery state machine or retry of a failed round.
     bool swap_round(SegmentWindow& window, LayerSegment& segment, std::string& err);
     std::string verify(const Plan& plan, LayerSegment& segment, const SegmentWindow& window, unsigned executed);
     // Read-only JSON formatting lives in the probe translation unit (segment_loopback.cpp).

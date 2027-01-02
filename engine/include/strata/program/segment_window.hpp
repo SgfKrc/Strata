@@ -54,7 +54,9 @@ public:
     bool resolve_swaps(bool publish, std::string& err, uint64_t* wait_ns = nullptr);
     // Zero the adaptive heat counters only. The cache slots and their residency stay in place:
     // the ExpertCache is a process-lifetime resource, and request boundaries may isolate its
-    // heat memory, not refill the slots back to the initial ranking.
+    // heat memory, not refill the slots back to the initial ranking. Call only at a service
+    // request boundary, after restart(), with no pending verify: if the cursor is not idle or
+    // a verify's heat snapshot is still pending, this throws std::logic_error and changes nothing.
     void clear_heat();
     bool check_residency(std::span<const int32_t> expected, std::string& err) const;
     bool chain(SegmentWindow& tail, std::string& err);

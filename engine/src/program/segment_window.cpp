@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <numeric>
+#include <stdexcept>
 
 namespace strata::program {
 namespace {
@@ -261,6 +262,8 @@ bool SegmentWindow::enable_swaps(core::ExpertCache& cache, std::string& err) {
 }
 
 void SegmentWindow::clear_heat() {
+    if (!cursor_.idle() || !prewindow_usage_.empty())
+        throw std::logic_error("window: clear_heat requires an idle window with no pending verify");
     if (!dispatch_.usage.empty()) std::fill(dispatch_.usage.begin(), dispatch_.usage.end(), 0.0f);
 }
 
